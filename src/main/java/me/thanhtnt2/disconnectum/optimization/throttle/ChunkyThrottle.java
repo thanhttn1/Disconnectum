@@ -10,6 +10,7 @@ import me.thanhtnt2.disconnectum.optimization.api.BackgroundWorkThrottle;
 import me.thanhtnt2.disconnectum.optimization.api.ServerLoadSnapshot;
 import me.thanhtnt2.disconnectum.optimization.config.ChunkyMode;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
+import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyBridge.ChunkyBridgeException;
 import net.minecraft.server.MinecraftServer;
 import net.neoforged.fml.ModList;
 
@@ -25,17 +26,26 @@ import net.neoforged.fml.ModList;
  *
  * <p>Only tasks this class paused are ever continued, so a task the player paused or cancelled by hand is never
  * revived. All methods run on the server thread; the map is concurrent only so the status command can read it.
+ *
+ * <p>Failures: a call into Chunky that throws is logged once per streak. After {@value #MAX_BRIDGE_FAILURES}
+ * failures in a row the integration is switched off for the session, so a broken Chunky version can never flood
+ * the log or cost server time.
  */
 public final class ChunkyThrottle implements BackgroundWorkThrottle {
+
+    /** Result of looking for Chunky, for diagnostics. */
+    public enum BridgeState { NOT_CHECKED, READY, NOT_INSTALLED, INCOMPATIBLE, DISABLED_AFTER_ERRORS }
 
     private static final String CHUNKY_MOD_ID = "chunky";
     /** After this many failed resume attempts (one per second) the world is forgotten. */
     private static final int MAX_RESUME_ATTEMPTS = 15;
+    private static final int MAX_BRIDGE_FAILURES = 3;
 
     /** World name to number of failed resume attempts so far. */
     private final Map<String, Integer> heldWorlds = new ConcurrentHashMap<>();
     private ChunkyBridge bridge;
-    private boolean bridgeFailed;
+    private BridgeState bridgeState = BridgeState.NOT_CHECKED;
+    private int consecutiveFailures;
 
     private boolean muted;
     private long mutedUntilNanos;
@@ -82,6 +92,7 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
 
     @Override
     public void onServerStopped() {
+        // Chunky saves paused tasks itself when the server stops, so nothing has to be continued here.
         heldWorlds.clear();
         muted = false;
         warned = false;
@@ -111,9 +122,38 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         return pauseRunningTasks();
     }
 
+    /** Continues everything this class holds, without muting; used when the whole mod is switched off. */
+    public void releaseAll() {
+        resumeHeldTasks();
+        muted = false;
+        warned = false;
+    }
+
     /** Worlds whose Chunky task is currently held back by Disconnectum. */
     public List<String> heldWorlds() {
         return List.copyOf(heldWorlds.keySet());
+    }
+
+    public BridgeState bridgeState() {
+        return bridgeState;
+    }
+
+    public boolean isMutedNow() {
+        return isMuted();
+    }
+
+    /** Number of Chunky tasks running right now, or -1 when Chunky cannot be queried. */
+    public int runningTaskCount() {
+        ChunkyBridge chunky = bridge();
+        if (chunky == null) {
+            return -1;
+        }
+        try {
+            return chunky.runningWorlds().size();
+        } catch (ChunkyBridgeException exception) {
+            recordFailure(exception);
+            return -1;
+        }
     }
 
     private boolean isMuted() {
@@ -132,8 +172,7 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
                 || (warned && now - nextWarningNanos < 0L)) {
             return;
         }
-        ChunkyBridge chunky = bridge();
-        if (chunky == null || chunky.runningWorlds().isEmpty()) {
+        if (runningTaskCount() <= 0) {
             return;
         }
         warned = true;
@@ -147,13 +186,18 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
             return 0;
         }
         int paused = 0;
-        for (String world : chunky.runningWorlds()) {
-            if (chunky.pause(world)) {
-                paused++;
-                if (heldWorlds.putIfAbsent(world, 0) == null) {
-                    Disconnectum.LOGGER.info("Paused Chunky task for {} while the server catches up", world);
+        try {
+            for (String world : chunky.runningWorlds()) {
+                if (chunky.pause(world)) {
+                    paused++;
+                    if (heldWorlds.putIfAbsent(world, 0) == null) {
+                        Disconnectum.LOGGER.info("Paused Chunky task for {} while the server catches up", world);
+                    }
                 }
             }
+            consecutiveFailures = 0;
+        } catch (ChunkyBridgeException exception) {
+            recordFailure(exception);
         }
         return paused;
     }
@@ -164,36 +208,72 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
             heldWorlds.clear();
             return;
         }
-        for (String world : new ArrayList<>(heldWorlds.keySet())) {
-            if (chunky.resume(world)) {
-                heldWorlds.remove(world);
-                Disconnectum.LOGGER.info("Continued Chunky task for {}", world);
-                continue;
+        try {
+            for (String world : new ArrayList<>(heldWorlds.keySet())) {
+                resumeWorld(chunky, world);
             }
-            // The task is probably still winding down after the pause; try again on the next periodic tick.
-            int attempts = heldWorlds.merge(world, 1, Integer::sum);
-            if (attempts >= MAX_RESUME_ATTEMPTS) {
-                heldWorlds.remove(world);
-                Disconnectum.LOGGER.warn("Gave up continuing Chunky task for {}; use /chunky continue", world);
-            }
+            consecutiveFailures = 0;
+        } catch (ChunkyBridgeException exception) {
+            recordFailure(exception);
+        }
+    }
+
+    private void resumeWorld(ChunkyBridge chunky, String world) {
+        if (chunky.resume(world)) {
+            heldWorlds.remove(world);
+            Disconnectum.LOGGER.info("Continued Chunky task for {}", world);
+            return;
+        }
+        // The task is probably still winding down after the pause; try again on the next periodic tick.
+        int attempts = heldWorlds.merge(world, 1, Integer::sum);
+        if (attempts >= MAX_RESUME_ATTEMPTS) {
+            heldWorlds.remove(world);
+            Disconnectum.LOGGER.warn("Gave up continuing Chunky task for {}; use /chunky continue", world);
+        }
+    }
+
+    /** Logs the first failure of a streak with its stack trace, and gives up for the session after a few. */
+    private void recordFailure(ChunkyBridgeException exception) {
+        consecutiveFailures++;
+        if (consecutiveFailures == 1) {
+            Disconnectum.LOGGER.warn("Talking to Chunky failed (Chunky {}); will retry", chunkyVersion(), exception);
+        }
+        if (consecutiveFailures >= MAX_BRIDGE_FAILURES) {
+            bridge = null;
+            bridgeState = BridgeState.DISABLED_AFTER_ERRORS;
+            heldWorlds.clear();
+            Disconnectum.LOGGER.error("Chunky integration disabled for this session after {} failures in a row."
+                    + " Use /chunky commands manually.", consecutiveFailures);
         }
     }
 
     /** Resolves the bridge lazily; a failure is logged once and disables the integration. */
     private ChunkyBridge bridge() {
-        if (bridge != null || bridgeFailed) {
+        if (bridge != null) {
             return bridge;
         }
+        if (bridgeState != BridgeState.NOT_CHECKED) {
+            return null;
+        }
         if (!ModList.get().isLoaded(CHUNKY_MOD_ID)) {
-            bridgeFailed = true;
+            bridgeState = BridgeState.NOT_INSTALLED;
             return null;
         }
         try {
             bridge = ChunkyBridge.create(ChunkyThrottle.class.getClassLoader());
+            bridgeState = BridgeState.READY;
+            Disconnectum.LOGGER.info("Chunky {} detected, integration ready", chunkyVersion());
         } catch (ReflectiveOperationException | LinkageError exception) {
-            bridgeFailed = true;
-            Disconnectum.LOGGER.warn("Chunky is installed but its API could not be used; throttling disabled", exception);
+            bridgeState = BridgeState.INCOMPATIBLE;
+            Disconnectum.LOGGER.warn("Chunky {} is installed but its API changed; integration disabled",
+                    chunkyVersion(), exception);
         }
         return bridge;
+    }
+
+    private static String chunkyVersion() {
+        return ModList.get().getModContainerById(CHUNKY_MOD_ID)
+                .map(container -> container.getModInfo().getVersion().toString())
+                .orElse("unknown");
     }
 }

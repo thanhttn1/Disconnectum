@@ -28,9 +28,17 @@ public final class ServerLoadEvents {
     private static final int PERIODIC_INTERVAL_TICKS = 20;
 
     private final ServerLoadMonitor monitor = ServerLoadMonitor.INSTANCE;
-    private final WorkerThreadGovernor governor = new WorkerThreadGovernor();
+    private final WorkerThreadGovernor governor;
+    private final HiccupMeter hiccupMeter;
     private long tickCounter;
     private boolean startupGraceStarted;
+    /** True while the mod has state that must be cleaned up if the master switch is turned off. */
+    private boolean active;
+
+    public ServerLoadEvents(WorkerThreadGovernor governor, HiccupMeter hiccupMeter) {
+        this.governor = governor;
+        this.hiccupMeter = hiccupMeter;
+    }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onTickStart(ServerTickEvent.Pre event) {
@@ -45,9 +53,14 @@ public final class ServerLoadEvents {
     public void onTickEnd(ServerTickEvent.Post event) {
         DisconnectumConfig.Settings settings = DisconnectumConfig.get();
         if (!settings.enabled()) {
+            deactivate(event.getServer());
             return;
         }
         MinecraftServer server = event.getServer();
+        active = true;
+        if (settings.diagnostics().hiccupMeter() && !hiccupMeter.isRunning()) {
+            hiccupMeter.start();
+        }
         Transition transition = monitor.onTickEnd(System.nanoTime(), settings.monitor());
         if (transition != Transition.NONE) {
             dispatch(server, transition, settings);
@@ -55,7 +68,7 @@ public final class ServerLoadEvents {
 
         tickCounter++;
         if (tickCounter % settings.threads().scanIntervalTicks() == 0) {
-            governor.sweep(settings.threads());
+            governor.sweep(settings.threads(), true);
         }
         if (tickCounter % PERIODIC_INTERVAL_TICKS == 0) {
             runPeriodicHooks(server);
@@ -65,17 +78,26 @@ public final class ServerLoadEvents {
     /** Runs after Chunky's own listener, so tasks it auto-resumed are visible and can be paused right away. */
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onServerStarting(ServerStartingEvent event) {
+        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
+        if (settings.enabled() && settings.diagnostics().hiccupMeter()) {
+            hiccupMeter.start();
+        }
         beginStartupGrace(event.getServer());
     }
 
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
         beginStartupGrace(event.getServer());
-        governor.sweep(DisconnectumConfig.get().threads());
+        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
+        governor.sweep(settings.threads(), settings.enabled());
     }
 
     @SubscribeEvent
     public void onServerStopped(ServerStoppedEvent event) {
+        hiccupMeter.stop();
+        // The worker pool outlives the world, so leave its threads exactly as we found them.
+        governor.restoreAll();
+        active = false;
         monitor.reset();
         startupGraceStarted = false;
         tickCounter = 0L;
@@ -86,6 +108,28 @@ public final class ServerLoadEvents {
                 Disconnectum.LOGGER.error("Throttle {} failed while the server stopped", throttle, exception);
             }
         }
+    }
+
+    /**
+     * Runs once when the master switch is turned off while the mod was working: releases everything that was
+     * held back (paused Chunky tasks, lowered thread priorities) so that "off" really means off.
+     */
+    private void deactivate(MinecraftServer server) {
+        if (!active) {
+            return;
+        }
+        active = false;
+        monitor.reset();
+        governor.restoreAll();
+        hiccupMeter.stop();
+        for (BackgroundWorkThrottle throttle : DisconnectumApi.getThrottles()) {
+            try {
+                throttle.onOverloadEnd(server, ServerLoadSnapshot.IDLE);
+            } catch (RuntimeException | LinkageError exception) {
+                Disconnectum.LOGGER.error("Throttle {} failed while the mod was switched off", throttle, exception);
+            }
+        }
+        Disconnectum.LOGGER.info("Disconnectum switched off: held tasks released, thread priorities restored");
     }
 
     private void beginStartupGrace(MinecraftServer server) {
@@ -122,7 +166,7 @@ public final class ServerLoadEvents {
         }
         NeoForge.EVENT_BUS.post(new OverloadStateChangedEvent(server, snapshot, overloaded));
         if (overloaded) {
-            governor.sweep(settings.threads());
+            governor.sweep(settings.threads(), true);
         }
     }
 

@@ -53,7 +53,7 @@ final class ChunkyBridge {
 
     /** Names of worlds that currently have a running Chunky task; empty while Chunky is not initialised. */
     List<String> runningWorlds() {
-        Object chunky = invoke(getInstance, null);
+        Object chunky = currentChunky();
         if (chunky == null) {
             return List.of();
         }
@@ -73,7 +73,7 @@ final class ChunkyBridge {
     }
 
     private boolean callApi(Method method, String world) {
-        Object chunky = invoke(getInstance, null);
+        Object chunky = currentChunky();
         if (chunky == null) {
             return false;
         }
@@ -81,11 +81,38 @@ final class ChunkyBridge {
         return api != null && Boolean.TRUE.equals(invoke(method, api, world));
     }
 
+    /**
+     * Chunky's {@code ChunkyProvider.get()} throws {@link IllegalStateException} ("Chunky is not loaded") while it
+     * is not initialised, for example during shutdown. That is a normal state, not a failure, so it maps to
+     * {@code null}. Any other problem is reported as a {@link ChunkyBridgeException}.
+     */
+    private Object currentChunky() {
+        try {
+            return getInstance.invoke(null);
+        } catch (InvocationTargetException exception) {
+            if (exception.getCause() instanceof IllegalStateException) {
+                return null;
+            }
+            throw new ChunkyBridgeException("Chunky call failed: " + getInstance.getName(), exception);
+        } catch (IllegalAccessException exception) {
+            throw new ChunkyBridgeException("Chunky call failed: " + getInstance.getName(), exception);
+        }
+    }
+
     private static Object invoke(Method method, Object target, Object... arguments) {
         try {
             return method.invoke(target, arguments);
         } catch (IllegalAccessException | InvocationTargetException exception) {
-            throw new IllegalStateException("Chunky call failed: " + method.getName(), exception);
+            throw new ChunkyBridgeException("Chunky call failed: " + method.getName(), exception);
+        }
+    }
+
+    /** A call into Chunky failed for a reason other than Chunky simply not being ready. */
+    static final class ChunkyBridgeException extends RuntimeException {
+        private static final long serialVersionUID = 1L;
+
+        ChunkyBridgeException(String message, Throwable cause) {
+            super(message, cause);
         }
     }
 }

@@ -1,6 +1,7 @@
 package me.thanhtnt2.disconnectum.optimization.throttle;
 
 import me.thanhtnt2.disconnectum.optimization.api.ServerLoadSnapshot;
+import me.thanhtnt2.disconnectum.optimization.command.DisconnectumCommand;
 import net.minecraft.ChatFormatting;
 import net.minecraft.network.chat.ClickEvent;
 import net.minecraft.network.chat.Component;
@@ -24,10 +25,16 @@ final class ChunkyWarning {
     private ChunkyWarning() {
     }
 
+    /**
+     * Sends the warning only to players who are allowed to answer it, so nobody gets buttons that do nothing.
+     * The permission test is the same one the commands use.
+     */
     static void broadcast(MinecraftServer server, ServerLoadSnapshot snapshot, int ignoreMinutes) {
         Component message = build(snapshot, ignoreMinutes);
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
-            player.sendSystemMessage(message);
+            if (DisconnectumCommand.canUse(player.createCommandSourceStack())) {
+                player.sendSystemMessage(message);
+            }
         }
     }
 

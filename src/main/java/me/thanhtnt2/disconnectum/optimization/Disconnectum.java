@@ -7,9 +7,11 @@ import com.mojang.logging.LogUtils;
 import me.thanhtnt2.disconnectum.optimization.api.DisconnectumApi;
 import me.thanhtnt2.disconnectum.optimization.command.DisconnectumCommand;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
+import me.thanhtnt2.disconnectum.optimization.monitor.HiccupMeter;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadEvents;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadMonitor;
 import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyThrottle;
+import me.thanhtnt2.disconnectum.optimization.throttle.WorkerThreadGovernor;
 import net.minecraft.resources.ResourceLocation;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
@@ -35,6 +37,8 @@ public final class Disconnectum {
     private static final String CHUNKY_MAX_WORKING_PROPERTY = "chunky.maxWorkingCount";
 
     private final ChunkyThrottle chunkyThrottle = new ChunkyThrottle();
+    private final WorkerThreadGovernor workerThreadGovernor = new WorkerThreadGovernor();
+    private final HiccupMeter hiccupMeter = new HiccupMeter();
 
     public Disconnectum(IEventBus modEventBus, ModContainer modContainer) {
         modContainer.registerConfig(ModConfig.Type.COMMON, DisconnectumConfig.SPEC);
@@ -44,7 +48,7 @@ public final class Disconnectum {
         DisconnectumApi.bindLoadView(ServerLoadMonitor.INSTANCE);
         DisconnectumApi.registerThrottle(ResourceLocation.fromNamespaceAndPath(MOD_ID, "chunky"), chunkyThrottle);
 
-        NeoForge.EVENT_BUS.register(new ServerLoadEvents());
+        NeoForge.EVENT_BUS.register(new ServerLoadEvents(workerThreadGovernor, hiccupMeter));
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
     }
 
@@ -53,7 +57,7 @@ public final class Disconnectum {
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
-        DisconnectumCommand.register(event.getDispatcher(), chunkyThrottle);
+        DisconnectumCommand.register(event.getDispatcher(), chunkyThrottle, workerThreadGovernor, hiccupMeter);
     }
 
     /**

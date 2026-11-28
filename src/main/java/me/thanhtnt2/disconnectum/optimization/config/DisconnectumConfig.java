@@ -53,7 +53,12 @@ public final class DisconnectumConfig {
     private static final ModConfigSpec.BooleanValue KEEP_ALIVE_FORGIVE_OWNER;
     private static final ModConfigSpec.BooleanValue KEEP_ALIVE_FORGIVE_STALLS;
     private static final ModConfigSpec.IntValue KEEP_ALIVE_STALL_MILLIS;
-    private static final ModConfigSpec.BooleanValue KEEP_ALIVE_CLIENT_FAST_REPLY;
+    private static final ModConfigSpec.BooleanValue KEEP_ALIVE_FAST_REPLY;
+    private static final ModConfigSpec.IntValue KEEP_ALIVE_CLIENT_READ_TIMEOUT;
+
+    // ---- diagnostics ----
+    private static final ModConfigSpec.BooleanValue DIAG_HICCUP_METER;
+    private static final ModConfigSpec.IntValue DIAG_HICCUP_THRESHOLD;
 
     static {
         BUILDER.comment("When the server counts as overloaded. Background work is held back while it is.")
@@ -143,19 +148,40 @@ public final class DisconnectumConfig {
                 .push("keepAlive");
         KEEP_ALIVE_FORGIVE_OWNER = BUILDER
                 .comment("Never disconnect the singleplayer owner (or LAN host) for a keep-alive timeout.",
-                        "Inside one JVM there is no network, so a missed reply can only mean the game was starved of CPU or memory.")
+                        "Inside one JVM there is no network, so a missed reply can only mean the game was starved of CPU or memory.",
+                        "Some Minecraft versions already exempt the owner themselves; then this option is simply redundant.")
                 .define("forgiveSingleplayerOwner", true);
         KEEP_ALIVE_FORGIVE_STALLS = BUILDER
-                .comment("Do not time other players out when the timeout check runs inside a server tick that has been",
-                        "running for at least serverStallMillis. The server thread could not process their reply during that time.")
+                .comment("Do not time other players out when the server thread was stuck in one long tick for the whole waiting time,",
+                        "because it could not process their reply during that time. The tick must have lasted at least serverStallMillis.")
                 .define("forgiveServerStalls", true);
         KEEP_ALIVE_STALL_MILLIS = BUILDER
-                .comment("How long (ms) the current server tick must have been running for the stall protection to apply.")
+                .comment("Minimum length (ms) of the stuck tick for the stall protection to apply.")
                 .defineInRange("serverStallMillis", 3000, 500, 14000);
-        KEEP_ALIVE_CLIENT_FAST_REPLY = BUILDER
-                .comment("Client side, remote servers only: answer keep-alive packets straight from the network thread so a",
-                        "frozen render thread cannot make the server drop you. Singleplayer is not affected.")
-                .define("clientFastReply", true);
+        KEEP_ALIVE_FAST_REPLY = BUILDER
+                .comment("Client side, remote servers only: answer keep-alive packets straight from the network thread.",
+                        "Vanilla already replies from the network thread and only delays the reply while the window is frozen",
+                        "(for example while you drag it), so this is a niche safeguard. It swallows the packet, so leave it off",
+                        "if another mod needs to see keep-alives. Singleplayer is not affected. Rejoin to apply.")
+                .define("fastReplyOnRemote", false);
+        KEEP_ALIVE_CLIENT_READ_TIMEOUT = BUILDER
+                .comment("Client side, remote servers only: seconds without any data from the server before the client gives up",
+                        "(vanilla: 30). 0 keeps vanilla. Raise it if a heavily loaded server freezes for longer than 30 s and you",
+                        "get kicked with 'Timed out'. Rejoin to apply.")
+                .defineInRange("clientReadTimeoutSeconds", 0, 0, 600);
+        BUILDER.pop();
+    }
+
+    static {
+        BUILDER.comment("Measurements that help to find out why the game freezes.")
+                .push("diagnostics");
+        DIAG_HICCUP_METER = BUILDER
+                .comment("Run a tiny background thread that notices when the whole game freezes (garbage collection, memory",
+                        "swapping, CPU starvation) and reports it in the log and in /disconnectum debug.")
+                .define("hiccupMeter", true);
+        DIAG_HICCUP_THRESHOLD = BUILDER
+                .comment("A freeze at least this long (ms) is counted and logged (at most one log line per 30 seconds).")
+                .defineInRange("hiccupThresholdMillis", 1000, 100, 60000);
         BUILDER.pop();
     }
 
@@ -227,8 +253,9 @@ public final class DisconnectumConfig {
                 List.copyOf(read(THREADS_NAME_PREFIXES)));
         KeepAlive keepAlive = new KeepAlive(
                 read(KEEP_ALIVE_FORGIVE_OWNER), read(KEEP_ALIVE_FORGIVE_STALLS),
-                read(KEEP_ALIVE_STALL_MILLIS), read(KEEP_ALIVE_CLIENT_FAST_REPLY));
-        return new Settings(read(ENABLED), read(LOG_TRANSITIONS), monitor, chunky, threads, keepAlive);
+                read(KEEP_ALIVE_STALL_MILLIS), read(KEEP_ALIVE_FAST_REPLY), read(KEEP_ALIVE_CLIENT_READ_TIMEOUT));
+        Diagnostics diagnostics = new Diagnostics(read(DIAG_HICCUP_METER), read(DIAG_HICCUP_THRESHOLD));
+        return new Settings(read(ENABLED), read(LOG_TRANSITIONS), monitor, chunky, threads, keepAlive, diagnostics);
     }
 
     /** Falls back to the default while the file is not loaded yet, so reads never throw. */
@@ -238,7 +265,8 @@ public final class DisconnectumConfig {
     }
 
     public record Settings(boolean enabled, boolean logTransitions,
-                           Monitor monitor, Chunky chunky, Threads threads, KeepAlive keepAlive) {
+                           Monitor monitor, Chunky chunky, Threads threads, KeepAlive keepAlive,
+                           Diagnostics diagnostics) {
     }
 
     public record Monitor(double enterTickMillis, double exitTickMillis,
@@ -256,6 +284,9 @@ public final class DisconnectumConfig {
     }
 
     public record KeepAlive(boolean forgiveSingleplayerOwner, boolean forgiveServerStalls,
-                            int serverStallMillis, boolean clientFastReply) {
+                            int serverStallMillis, boolean fastReplyOnRemote, int clientReadTimeoutSeconds) {
+    }
+
+    public record Diagnostics(boolean hiccupMeter, int hiccupThresholdMillis) {
     }
 }

@@ -1,12 +1,14 @@
 modLoader="javafml"
 loaderVersion="${loader_version_range}"
 license="${mod_license}"
+issueTrackerURL="https://github.com/thanhttn1/Disconnectum/issues"
 
 [[mods]]
 modId="${mod_id}"
 version="${mod_version}"
 displayName="${mod_name}"
 authors="thanhtnt2"
+displayURL="https://github.com/thanhttn1/Disconnectum"
 description='''
 An optimization mod for singleplayer that prevents the "server disconnected" problem in heavy modpacks.
 

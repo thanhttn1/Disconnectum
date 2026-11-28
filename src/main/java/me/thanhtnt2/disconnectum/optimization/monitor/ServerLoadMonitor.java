@@ -15,8 +15,11 @@ import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
  * <h2>Two signals</h2>
  * <ul>
  *   <li><b>Tick time</b>: duration of the tick itself, measured from the first to the last tick listener.</li>
- *   <li><b>Loop lag</b>: how far consecutive tick starts drift beyond 50 ms. Chunk work that vanilla runs on the
- *       server thread between ticks never shows up in tick time, but it delays the next tick and shows up here.</li>
+ *   <li><b>Loop lag</b>: how far consecutive tick starts drift from the 50 ms schedule. Chunk work that vanilla runs on
+ *       the server thread between ticks never shows up in tick time, but it delays the next tick and shows up here.
+ *       The average is <em>signed</em> (a short loop counts as negative lag) and only clamped at zero when it is
+ *       read. Timer jitter and catch-up ticks therefore cancel out instead of piling up as false lag, which a
+ *       plain {@code max(0, ...)} per sample would do on machines with a coarse sleep timer.</li>
  * </ul>
  */
 public final class ServerLoadMonitor implements ServerLoadView {
@@ -38,6 +41,7 @@ public final class ServerLoadMonitor implements ServerLoadView {
     private boolean hasPreviousTickStart;
     private long previousTickStartNanos;
     private double smoothedTickMillis;
+    /** Signed on purpose, see the class comment; read through {@link #positiveLagMillis()}. */
     private double smoothedLagMillis;
     private double peakTickMillis;
 
@@ -46,6 +50,12 @@ public final class ServerLoadMonitor implements ServerLoadView {
     private int calmTicks;
     private boolean holdActive;
     private long holdUntilNanos;
+
+    // Counters for /disconnectum debug; written on the server thread, read from it too, volatile for safety.
+    private volatile long ticksObserved;
+    private volatile double lastTickMillis;
+    private volatile int overloadEntries;
+    private volatile long lastTransitionWallClockMillis;
 
     private ServerLoadMonitor() {
     }
@@ -59,6 +69,23 @@ public final class ServerLoadMonitor implements ServerLoadView {
      * How long the tick that is running right now has been running; 0 outside a tick.
      * The keep-alive guard uses this to tell "the server was stuck" from "the client went silent".
      */
+    public long ticksObserved() {
+        return ticksObserved;
+    }
+
+    public double lastTickMillis() {
+        return lastTickMillis;
+    }
+
+    public int overloadEntries() {
+        return overloadEntries;
+    }
+
+    /** Wall-clock time of the last overload/recovery change, 0 when there was none yet. */
+    public long lastTransitionWallClockMillis() {
+        return lastTransitionWallClockMillis;
+    }
+
     public double currentTickElapsedMillis() {
         if (!inTick) {
             return 0.0D;
@@ -71,7 +98,7 @@ public final class ServerLoadMonitor implements ServerLoadView {
             long loopNanos = nowNanos - previousTickStartNanos;
             // A huge gap means the game was paused or the whole process froze, which is not load we can relieve.
             if (loopNanos <= config.lagSampleCapMillis() * 1_000_000L) {
-                double lagMillis = Math.max(0L, loopNanos - TARGET_TICK_NANOS) / NANOS_PER_MILLI;
+                double lagMillis = (loopNanos - TARGET_TICK_NANOS) / NANOS_PER_MILLI;
                 smoothedLagMillis = smooth(smoothedLagMillis, lagMillis, config.smoothingFactor());
             }
         }
@@ -88,6 +115,8 @@ public final class ServerLoadMonitor implements ServerLoadView {
         double tickMillis = (nowNanos - tickStartNanos) / NANOS_PER_MILLI;
         inTick = false;
 
+        ticksObserved++;
+        lastTickMillis = tickMillis;
         smoothedTickMillis = smooth(smoothedTickMillis, tickMillis, config.smoothingFactor());
         peakTickMillis = Math.max(peakTickMillis * PEAK_DECAY_PER_TICK, tickMillis);
 
@@ -122,13 +151,14 @@ public final class ServerLoadMonitor implements ServerLoadView {
         calmTicks = 0;
         holdActive = false;
         snapshot = ServerLoadSnapshot.IDLE;
+        // Diagnostics counters are kept on purpose: they describe the whole session, not one world.
     }
 
     private Transition evaluate(long nowNanos, boolean spike, DisconnectumConfig.Monitor config) {
         if (!overloaded) {
             boolean pressure = spike
                     || smoothedTickMillis >= config.enterTickMillis()
-                    || smoothedLagMillis >= config.enterLagMillis();
+                    || positiveLagMillis() >= config.enterLagMillis();
             if (!pressure) {
                 return Transition.NONE;
             }
@@ -139,7 +169,7 @@ public final class ServerLoadMonitor implements ServerLoadView {
         // Exit thresholds may never sit above the enter thresholds, otherwise the state would flap.
         double exitTick = Math.min(config.exitTickMillis(), config.enterTickMillis());
         double exitLag = Math.min(config.exitLagMillis(), config.enterLagMillis());
-        boolean calm = !spike && smoothedTickMillis < exitTick && smoothedLagMillis < exitLag;
+        boolean calm = !spike && smoothedTickMillis < exitTick && positiveLagMillis() < exitLag;
         calmTicks = calm ? calmTicks + 1 : 0;
 
         boolean heldLongEnough = nowNanos - overloadedSinceNanos >= config.minThrottleMillis() * 1_000_000L;
@@ -149,6 +179,7 @@ public final class ServerLoadMonitor implements ServerLoadView {
         }
         overloaded = false;
         holdActive = false;
+        lastTransitionWallClockMillis = System.currentTimeMillis();
         return Transition.LEFT_OVERLOAD;
     }
 
@@ -156,11 +187,17 @@ public final class ServerLoadMonitor implements ServerLoadView {
         overloaded = true;
         overloadedSinceNanos = nowNanos;
         calmTicks = 0;
+        overloadEntries++;
+        lastTransitionWallClockMillis = System.currentTimeMillis();
+    }
+
+    private double positiveLagMillis() {
+        return Math.max(0.0D, smoothedLagMillis);
     }
 
     private void publish(long nowNanos) {
         long overloadedForMillis = overloaded ? (nowNanos - overloadedSinceNanos) / 1_000_000L : 0L;
-        snapshot = new ServerLoadSnapshot(smoothedTickMillis, smoothedLagMillis, peakTickMillis,
+        snapshot = new ServerLoadSnapshot(smoothedTickMillis, positiveLagMillis(), peakTickMillis,
                 overloaded, overloadedForMillis);
     }
 

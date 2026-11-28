@@ -3,6 +3,7 @@ package me.thanhtnt2.disconnectum.optimization.client;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelPipeline;
 import io.netty.channel.local.LocalChannel;
+import io.netty.handler.timeout.ReadTimeoutHandler;
 
 import me.thanhtnt2.disconnectum.optimization.Disconnectum;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
@@ -23,6 +24,7 @@ import net.neoforged.neoforge.client.gui.IConfigScreenFactory;
 public final class DisconnectumClient {
 
     private static final String VANILLA_HANDLER_NAME = "packet_handler";
+    private static final String VANILLA_TIMEOUT_HANDLER_NAME = "timeout";
 
     public DisconnectumClient(ModContainer container) {
         // Adds a "Config" button in the Mods screen, generated from the ModConfigSpec.
@@ -32,7 +34,7 @@ public final class DisconnectumClient {
     @SubscribeEvent
     static void onLoggingIn(ClientPlayerNetworkEvent.LoggingIn event) {
         DisconnectumConfig.Settings settings = DisconnectumConfig.get();
-        if (!settings.enabled() || !settings.keepAlive().clientFastReply()) {
+        if (!settings.enabled()) {
             return;
         }
         Connection connection = event.getConnection();
@@ -45,6 +47,26 @@ public final class DisconnectumClient {
             return;
         }
         ChannelPipeline pipeline = channel.pipeline();
+        DisconnectumConfig.KeepAlive config = settings.keepAlive();
+        if (config.clientReadTimeoutSeconds() > 0) {
+            replaceReadTimeout(pipeline, config.clientReadTimeoutSeconds());
+        }
+        if (config.fastReplyOnRemote()) {
+            installFastReply(pipeline);
+        }
+    }
+
+    /** Swaps vanilla's 30 second read timeout for the configured one; silently skipped if the handler is absent. */
+    private static void replaceReadTimeout(ChannelPipeline pipeline, int seconds) {
+        if (pipeline.get(VANILLA_TIMEOUT_HANDLER_NAME) == null) {
+            Disconnectum.LOGGER.debug("No '{}' handler on this connection, read timeout left unchanged",
+                    VANILLA_TIMEOUT_HANDLER_NAME);
+            return;
+        }
+        pipeline.replace(VANILLA_TIMEOUT_HANDLER_NAME, VANILLA_TIMEOUT_HANDLER_NAME, new ReadTimeoutHandler(seconds));
+    }
+
+    private static void installFastReply(ChannelPipeline pipeline) {
         if (pipeline.get(FastKeepAliveHandler.HANDLER_NAME) != null) {
             return;
         }

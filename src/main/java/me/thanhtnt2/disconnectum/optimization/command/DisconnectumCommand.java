@@ -11,8 +11,10 @@ import me.thanhtnt2.disconnectum.optimization.api.ServerLoadSnapshot;
 import me.thanhtnt2.disconnectum.optimization.config.ChunkyMode;
 import me.thanhtnt2.disconnectum.optimization.config.ConfigPreset;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
+import me.thanhtnt2.disconnectum.optimization.monitor.HiccupMeter;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadMonitor;
 import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyThrottle;
+import me.thanhtnt2.disconnectum.optimization.throttle.WorkerThreadGovernor;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
@@ -23,6 +25,7 @@ import net.minecraft.server.level.ServerPlayer;
  *
  * <pre>
  * /disconnectum status
+ * /disconnectum debug
  * /disconnectum chunky continue | stop | mode ask|auto|off
  * /disconnectum preset relaxed|balanced|strict|off
  * </pre>
@@ -35,7 +38,8 @@ public final class DisconnectumCommand {
     private DisconnectumCommand() {
     }
 
-    public static void register(CommandDispatcher<CommandSourceStack> dispatcher, ChunkyThrottle chunkyThrottle) {
+    public static void register(CommandDispatcher<CommandSourceStack> dispatcher, ChunkyThrottle chunkyThrottle,
+                                WorkerThreadGovernor governor, HiccupMeter hiccupMeter) {
         LiteralArgumentBuilder<CommandSourceStack> chunky = Commands.literal("chunky")
                 .then(Commands.literal("continue").executes(context -> continueChunky(context, chunkyThrottle)))
                 .then(Commands.literal("stop").executes(context -> stopChunky(context, chunkyThrottle)))
@@ -49,6 +53,8 @@ public final class DisconnectumCommand {
         dispatcher.register(Commands.literal("disconnectum")
                 .requires(DisconnectumCommand::canUse)
                 .then(Commands.literal("status").executes(context -> printStatus(context, chunkyThrottle)))
+                .then(Commands.literal("debug")
+                        .executes(context -> printDebug(context, chunkyThrottle, governor, hiccupMeter)))
                 .then(chunky)
                 .then(preset));
     }
@@ -62,7 +68,8 @@ public final class DisconnectumCommand {
         return mode;
     }
 
-    private static boolean canUse(CommandSourceStack source) {
+    /** Same rule for commands and for who receives the Chunky warning. */
+    public static boolean canUse(CommandSourceStack source) {
         if (source.hasPermission(2)) {
             return true;
         }
@@ -78,6 +85,14 @@ public final class DisconnectumCommand {
                 snapshot.overloaded() ? "OVERLOADED for " + snapshot.overloadedForMillis() + " ms" : "healthy",
                 held.isEmpty() ? "" : ", Chunky held: " + String.join(", ", held));
         reply(context, Component.literal(line));
+        return 1;
+    }
+
+    private static int printDebug(CommandContext<CommandSourceStack> context, ChunkyThrottle chunkyThrottle,
+                                  WorkerThreadGovernor governor, HiccupMeter hiccupMeter) {
+        for (String line : DiagnosticsReport.lines(chunkyThrottle, governor, hiccupMeter)) {
+            reply(context, Component.literal(line));
+        }
         return 1;
     }
 

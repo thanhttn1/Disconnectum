@@ -30,7 +30,6 @@
   "disconnectum.configuration.forgiveSingleplayerOwner": "Forgive Singleplayer Owner",
   "disconnectum.configuration.forgiveServerStalls": "Forgive Server Stalls",
   "disconnectum.configuration.serverStallMillis": "Server Stall Time (ms)",
-  "disconnectum.configuration.clientFastReply": "Fast Client Reply",
   "disconnectum.configuration.mode": "Chunky Mode",
   "disconnectum.configuration.warnAfterSeconds": "Warn After Overload (seconds)",
   "disconnectum.configuration.warnRepeatSeconds": "Warning Interval (seconds)",
@@ -45,5 +44,11 @@
   "disconnectum.command.mode": "Chunky mode is now %s (saved to the config file, no restart needed).",
   "disconnectum.command.preset": "Preset '%s' applied and saved. It takes effect immediately.",
   "disconnectum.command.restart": "Restart the game for the Chunky limit of %s simultaneous chunks to take effect.",
-  "disconnectum.command.failed": "The Disconnectum config is not loaded yet; try again in a moment."
+  "disconnectum.command.failed": "The Disconnectum config is not loaded yet; try again in a moment.",
+  "disconnectum.configuration.fastReplyOnRemote": "Fast Keep-Alive Reply (remote)",
+  "disconnectum.configuration.clientReadTimeoutSeconds": "Client Read Timeout (seconds)",
+  "disconnectum.configuration.diagnostics": "Diagnostics",
+  "disconnectum.configuration.diagnostics.title": "Diagnostics",
+  "disconnectum.configuration.hiccupMeter": "Freeze Meter",
+  "disconnectum.configuration.hiccupThresholdMillis": "Freeze Threshold (ms)"
 }

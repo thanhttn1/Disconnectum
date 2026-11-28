@@ -30,7 +30,6 @@
   "disconnectum.configuration.forgiveSingleplayerOwner": "Bỏ qua timeout cho chủ thế giới",
   "disconnectum.configuration.forgiveServerStalls": "Bỏ qua timeout khi server đứng",
   "disconnectum.configuration.serverStallMillis": "Thời gian server đứng (ms)",
-  "disconnectum.configuration.clientFastReply": "Phản hồi nhanh phía client",
   "disconnectum.configuration.mode": "Chế độ Chunky",
   "disconnectum.configuration.warnAfterSeconds": "Cảnh báo sau khi quá tải (giây)",
   "disconnectum.configuration.warnRepeatSeconds": "Khoảng cách giữa các cảnh báo (giây)",
@@ -45,5 +44,11 @@
   "disconnectum.command.mode": "Chế độ Chunky giờ là %s (đã lưu vào file config, không cần khởi động lại).",
   "disconnectum.command.preset": "Đã áp dụng và lưu preset '%s'. Có hiệu lực ngay.",
   "disconnectum.command.restart": "Cần khởi động lại game để giới hạn %s chunk đồng thời của Chunky có hiệu lực.",
-  "disconnectum.command.failed": "Config của Disconnectum chưa nạp xong, hãy thử lại sau giây lát."
+  "disconnectum.command.failed": "Config của Disconnectum chưa nạp xong, hãy thử lại sau giây lát.",
+  "disconnectum.configuration.fastReplyOnRemote": "Phản hồi keep-alive nhanh (server ngoài)",
+  "disconnectum.configuration.clientReadTimeoutSeconds": "Thời gian chờ đọc phía client (giây)",
+  "disconnectum.configuration.diagnostics": "Chẩn đoán",
+  "disconnectum.configuration.diagnostics.title": "Chẩn đoán",
+  "disconnectum.configuration.hiccupMeter": "Đo hiện tượng đứng hình",
+  "disconnectum.configuration.hiccupThresholdMillis": "Ngưỡng đứng hình (ms)"
 }

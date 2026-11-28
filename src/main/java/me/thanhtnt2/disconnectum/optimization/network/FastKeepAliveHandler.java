@@ -6,10 +6,11 @@ import net.minecraft.network.protocol.common.ClientboundKeepAlivePacket;
 import net.minecraft.network.protocol.common.ServerboundKeepAlivePacket;
 
 /**
- * Client-side Netty handler that answers keep-alive packets on the network thread.
+ * Client-side Netty handler that answers keep-alive packets on the network thread, opt-in.
  *
- * <p>Vanilla answers on the render thread, so a frame that takes longer than the server's 15 s patience gets
- * the player kicked. Replying here does not depend on the render thread at all.
+ * <p>Vanilla 1.21.1 already replies from the network thread, but it holds the reply back while the window is
+ * frozen at the poll-events stage (for example while it is being dragged) and drops it after a minute. This
+ * handler replies regardless, which only matters in that narrow situation.
  *
  * <h2>Concurrency</h2>
  * {@code channelRead} always runs on the channel's own event loop, and Netty allows {@code writeAndFlush} from
@@ -27,6 +28,7 @@ public final class FastKeepAliveHandler extends ChannelInboundHandlerAdapter {
     public void channelRead(ChannelHandlerContext context, Object message) {
         if (message instanceof ClientboundKeepAlivePacket keepAlive) {
             context.channel().writeAndFlush(new ServerboundKeepAlivePacket(keepAlive.getId()));
+            KeepAliveStats.recordFastReply();
             return;
         }
         context.fireChannelRead(message);
