@@ -4,47 +4,65 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.Consumer;
+import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 import me.thanhtnt2.disconnectum.optimization.Disconnectum;
 import me.thanhtnt2.disconnectum.optimization.api.BackgroundWorkThrottle;
 import me.thanhtnt2.disconnectum.optimization.api.ServerLoadSnapshot;
+import me.thanhtnt2.disconnectum.optimization.compat.CompatRegistry;
 import me.thanhtnt2.disconnectum.optimization.config.ChunkyMode;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
+import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadMonitor;
 import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyBridge.ChunkyBridgeException;
 import net.minecraft.server.MinecraftServer;
-import net.neoforged.fml.ModList;
 
-/**
- * Keeps Chunky from pushing an overloaded server into a disconnect, without taking control away from the player.
- *
- * <ul>
- *   <li>{@link ChunkyMode#ASK} (default): never touches Chunky by itself. While the server stays overloaded and
- *       a task is running, a clickable warning offers to continue or to stop.</li>
- *   <li>{@link ChunkyMode#AUTO}: pauses running tasks while overloaded and continues them afterwards.</li>
- *   <li>{@link ChunkyMode#OFF}: does nothing.</li>
- * </ul>
- *
- * <p>Only tasks this class paused are ever continued, so a task the player paused or cancelled by hand is never
- * revived. All methods run on the server thread; the map is concurrent only so the status command can read it.
- *
- * <p>Failures: a call into Chunky that throws is logged once per streak. After {@value #MAX_BRIDGE_FAILURES}
- * failures in a row the integration is switched off for the session, so a broken Chunky version can never flood
- * the log or cost server time.
- */
 public final class ChunkyThrottle implements BackgroundWorkThrottle {
 
-    /** Result of looking for Chunky, for diagnostics. */
     public enum BridgeState { NOT_CHECKED, READY, NOT_INSTALLED, INCOMPATIBLE, DISABLED_AFTER_ERRORS }
 
-    private static final String CHUNKY_MOD_ID = "chunky";
-    /** After this many failed resume attempts (one per second) the world is forgotten. */
-    private static final int MAX_RESUME_ATTEMPTS = 15;
+    enum HoldState { AUTO_HELD, MANUAL_HELD, RESUME_REQUESTED }
+
+    record ChunkyOptions(ChunkyMode mode, int warnAfterSeconds, int warnRepeatSeconds, int ignoreMinutes) {
+    }
+
+    @FunctionalInterface
+    interface BridgeFactory {
+        ChunkyControl create() throws ReflectiveOperationException;
+    }
+
+    private static final class HeldWorld {
+        HoldState state;
+        boolean windDownComplete;
+        int postWindDownAttempts;
+
+        HeldWorld(HoldState state) {
+            this.state = state;
+        }
+    }
+
+    static final int MAX_RESUME_ATTEMPTS = 15;
     private static final int MAX_BRIDGE_FAILURES = 3;
 
-    /** World name to number of failed resume attempts so far. */
-    private final Map<String, Integer> heldWorlds = new ConcurrentHashMap<>();
-    private ChunkyBridge bridge;
-    private BridgeState bridgeState = BridgeState.NOT_CHECKED;
+    static final long[] RESUME_COOLDOWN_NANOS = {
+            8_000_000_000L,
+            15_000_000_000L,
+            30_000_000_000L
+    };
+    static final long RAPID_REOVERLOAD_WINDOW_NANOS = 30_000_000_000L;
+    static final long STABLE_DECAY_NANOS = 60_000_000_000L;
+
+    private final BooleanSupplier modLoaded;
+    private final BridgeFactory bridgeFactory;
+    private final Supplier<ChunkyOptions> optionsSupplier;
+    private final LongSupplier clockNanos;
+    private final BooleanSupplier serverStalledSupplier;
+
+    private final Map<String, HeldWorld> heldWorlds = new ConcurrentHashMap<>();
+    private ChunkyControl bridge;
+    private volatile BridgeState bridgeState = BridgeState.NOT_CHECKED;
     private int consecutiveFailures;
 
     private boolean muted;
@@ -52,86 +70,185 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
     private boolean warned;
     private long nextWarningNanos;
 
+    private int backoffStep;
+    private long lastAutoResumeNanos;
+    private boolean awaitingStabilityCheck;
+    private long resumeNotBeforeNanos;
+
+    public ChunkyThrottle() {
+        this(CompatRegistry::isChunkyLoaded,
+                () -> ChunkyBridge.create(ChunkyThrottle.class.getClassLoader()),
+                ChunkyThrottle::readConfigOptions,
+                System::nanoTime,
+                ServerLoadMonitor.INSTANCE::isStalling);
+    }
+
+    public ChunkyThrottle(BooleanSupplier serverStalledSupplier) {
+        this(CompatRegistry::isChunkyLoaded,
+                () -> ChunkyBridge.create(ChunkyThrottle.class.getClassLoader()),
+                ChunkyThrottle::readConfigOptions,
+                System::nanoTime,
+                serverStalledSupplier);
+    }
+
+    ChunkyThrottle(BooleanSupplier modLoaded, BridgeFactory bridgeFactory,
+                   Supplier<ChunkyOptions> optionsSupplier, LongSupplier clockNanos,
+                   BooleanSupplier serverStalledSupplier) {
+        this.modLoaded = modLoaded;
+        this.bridgeFactory = bridgeFactory;
+        this.optionsSupplier = optionsSupplier;
+        this.clockNanos = clockNanos;
+        this.serverStalledSupplier = serverStalledSupplier;
+    }
+
     @Override
     public void onOverloadBegin(MinecraftServer server, ServerLoadSnapshot snapshot) {
-        if (DisconnectumConfig.get().chunky().mode() == ChunkyMode.AUTO && !isMuted()) {
-            pauseRunningTasks();
+        handleOverloadBegin(snapshot);
+    }
+
+    void handleOverloadBegin(ServerLoadSnapshot snapshot) {
+        long now = clockNanos.getAsLong();
+        if (awaitingStabilityCheck && now - lastAutoResumeNanos < RAPID_REOVERLOAD_WINDOW_NANOS) {
+            backoffStep = Math.min(RESUME_COOLDOWN_NANOS.length - 1, backoffStep + 1);
+            awaitingStabilityCheck = false;
+        }
+        resumeNotBeforeNanos = 0L;
+
+        if (optionsSupplier.get().mode() == ChunkyMode.AUTO && !isMuted()) {
+            pauseRunningTasks(HoldState.AUTO_HELD);
         }
     }
 
     @Override
     public void onOverloadEnd(MinecraftServer server, ServerLoadSnapshot snapshot) {
+        handleOverloadEnd(snapshot);
+    }
+
+    void handleOverloadEnd(ServerLoadSnapshot snapshot) {
         warned = false;
-        resumeHeldTasks();
+        long now = clockNanos.getAsLong();
+        if (hasState(HoldState.AUTO_HELD)) {
+            resumeNotBeforeNanos = now + RESUME_COOLDOWN_NANOS[backoffStep];
+        }
     }
 
     @Override
     public void onPeriodicTick(MinecraftServer server, ServerLoadSnapshot snapshot) {
-        ChunkyMode mode = DisconnectumConfig.get().chunky().mode();
-        if (mode == ChunkyMode.OFF) {
+        handlePeriodicTick(snapshot, config -> ChunkyWarning.broadcast(server, snapshot, config.ignoreMinutes()));
+    }
+
+    void handlePeriodicTick(ServerLoadSnapshot snapshot) {
+        handlePeriodicTick(snapshot, config -> {});
+    }
+
+    private void handlePeriodicTick(ServerLoadSnapshot snapshot, Consumer<ChunkyOptions> warnSink) {
+        ChunkyOptions options = optionsSupplier.get();
+        boolean stalled = serverStalledSupplier.getAsBoolean();
+
+        if (options.mode() == ChunkyMode.OFF) {
+            promoteAutoHeldToResume();
+            drainResumeRequested(stalled);
             return;
         }
-        if (isMuted() && !heldWorlds.isEmpty()) {
-            // The player asked to continue, but the task was still winding down last time: retry.
-            resumeHeldTasks();
+
+        if (hasState(HoldState.RESUME_REQUESTED)) {
+            drainResumeRequested(stalled);
         }
-        if (!snapshot.overloaded()) {
-            if (!heldWorlds.isEmpty()) {
-                resumeHeldTasks();
+
+        if (snapshot.overloaded()) {
+            pollWindDown();
+            if (options.mode() == ChunkyMode.AUTO) {
+                if (!isMuted()) {
+                    pauseRunningTasks(HoldState.AUTO_HELD);
+                }
+                return;
             }
+            warnIfChunkyIsRunning(snapshot, options, warnSink);
             return;
         }
-        if (mode == ChunkyMode.AUTO) {
-            if (!isMuted()) {
-                pauseRunningTasks();
-            }
+
+        pollWindDown();
+        long now = clockNanos.getAsLong();
+        if (hasState(HoldState.AUTO_HELD) && now - resumeNotBeforeNanos >= 0L) {
+            resumeMatching(HoldState.AUTO_HELD, stalled, true);
+        }
+        if (!hasState(HoldState.AUTO_HELD) && lastAutoResumeNanos != 0L
+                && now - lastAutoResumeNanos >= STABLE_DECAY_NANOS) {
+            backoffStep = 0;
+            awaitingStabilityCheck = false;
+        }
+    }
+
+    // lets ServerLoadEvents finish wind-down-then-resume even after enabled=false
+    public void tickPendingReleases() {
+        if (!hasPendingReleases()) {
             return;
         }
-        warnIfChunkyIsRunning(server, snapshot);
+        drainResumeRequested(serverStalledSupplier.getAsBoolean());
+    }
+
+    public boolean hasPendingReleases() {
+        return hasState(HoldState.RESUME_REQUESTED);
     }
 
     @Override
     public void onServerStopped() {
-        // Chunky saves paused tasks itself when the server stops, so nothing has to be continued here.
         heldWorlds.clear();
+        bridge = null;
+        bridgeState = BridgeState.NOT_CHECKED;
+        consecutiveFailures = 0;
         muted = false;
+        mutedUntilNanos = 0L;
         warned = false;
+        nextWarningNanos = 0L;
+        backoffStep = 0;
+        lastAutoResumeNanos = 0L;
+        awaitingStabilityCheck = false;
+        resumeNotBeforeNanos = 0L;
     }
 
-    /**
-     * The player chose "Continue Chunky": release anything we hold and stay quiet for the configured time.
-     *
-     * @return number of tasks continued
-     */
     public int continueAndMute() {
+        ChunkyOptions options = optionsSupplier.get();
         muted = true;
-        mutedUntilNanos = System.nanoTime() + DisconnectumConfig.get().chunky().ignoreMinutes() * 60_000_000_000L;
-        int before = heldWorlds.size();
-        resumeHeldTasks();
-        return before - heldWorlds.size();
+        mutedUntilNanos = clockNanos.getAsLong() + options.ignoreMinutes() * 60_000_000_000L;
+        resumeNotBeforeNanos = 0L;
+        for (HeldWorld entry : heldWorlds.values()) {
+            entry.state = HoldState.RESUME_REQUESTED;
+        }
+        return drainResumeRequested(false);
     }
 
-    /**
-     * The player chose "Stop Chunky": pause every running task and keep it held until the server recovers
-     * (or until {@link #continueAndMute()} is used).
-     *
-     * @return number of tasks paused
-     */
     public int stopRunningTasks() {
         muted = false;
-        return pauseRunningTasks();
+        int paused = pauseRunningTasks(HoldState.MANUAL_HELD);
+        // pin any already wound-down auto-held worlds so cooldown won't resume them
+        for (HeldWorld entry : heldWorlds.values()) {
+            if (entry.state == HoldState.AUTO_HELD || entry.state == HoldState.RESUME_REQUESTED) {
+                entry.state = HoldState.MANUAL_HELD;
+                paused++;
+            }
+        }
+        return paused;
     }
 
-    /** Continues everything this class holds, without muting; used when the whole mod is switched off. */
     public void releaseAll() {
-        resumeHeldTasks();
         muted = false;
         warned = false;
+        resumeNotBeforeNanos = 0L;
+        promoteAutoHeldToResume();
+        drainResumeRequested(false);
     }
 
-    /** Worlds whose Chunky task is currently held back by Disconnectum. */
     public List<String> heldWorlds() {
         return List.copyOf(heldWorlds.keySet());
+    }
+
+    public int autoHeldCount() {
+        return countState(HoldState.AUTO_HELD);
+    }
+
+    public int manualHeldCount() {
+        return countState(HoldState.MANUAL_HELD);
     }
 
     public BridgeState bridgeState() {
@@ -142,31 +259,47 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         return isMuted();
     }
 
-    /** Number of Chunky tasks running right now, or -1 when Chunky cannot be queried. */
+    public int backoffStep() {
+        return backoffStep;
+    }
+
+    public long currentCooldownSeconds() {
+        return RESUME_COOLDOWN_NANOS[backoffStep] / 1_000_000_000L;
+    }
+
     public int runningTaskCount() {
-        ChunkyBridge chunky = bridge();
+        ChunkyControl chunky = bridge();
         if (chunky == null) {
             return -1;
         }
         try {
-            return chunky.runningWorlds().size();
+            int count = chunky.runningWorlds().size();
+            consecutiveFailures = 0;
+            return count;
         } catch (ChunkyBridgeException exception) {
             recordFailure(exception);
             return -1;
         }
     }
 
+    private void promoteAutoHeldToResume() {
+        for (HeldWorld entry : heldWorlds.values()) {
+            if (entry.state == HoldState.AUTO_HELD) {
+                entry.state = HoldState.RESUME_REQUESTED;
+            }
+        }
+    }
+
     private boolean isMuted() {
-        if (muted && System.nanoTime() - mutedUntilNanos >= 0L) {
+        if (muted && clockNanos.getAsLong() - mutedUntilNanos >= 0L) {
             muted = false;
         }
         return muted;
     }
 
-    private void warnIfChunkyIsRunning(MinecraftServer server, ServerLoadSnapshot snapshot) {
-        DisconnectumConfig.Chunky config = DisconnectumConfig.get().chunky();
-        long now = System.nanoTime();
-        // Cheap checks first: this runs once per second while overloaded.
+    private void warnIfChunkyIsRunning(ServerLoadSnapshot snapshot, ChunkyOptions config,
+                                       Consumer<ChunkyOptions> warnSink) {
+        long now = clockNanos.getAsLong();
         if (snapshot.overloadedForMillis() < config.warnAfterSeconds() * 1000L
                 || isMuted()
                 || (warned && now - nextWarningNanos < 0L)) {
@@ -177,22 +310,42 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         }
         warned = true;
         nextWarningNanos = now + config.warnRepeatSeconds() * 1_000_000_000L;
-        ChunkyWarning.broadcast(server, snapshot, config.ignoreMinutes());
+        warnSink.accept(config);
     }
 
-    private int pauseRunningTasks() {
-        ChunkyBridge chunky = bridge();
+    private int pauseRunningTasks(HoldState targetState) {
+        ChunkyControl chunky = bridge();
         if (chunky == null) {
             return 0;
         }
         int paused = 0;
         try {
             for (String world : chunky.runningWorlds()) {
+                HeldWorld existing = heldWorlds.get(world);
+                if (existing != null) {
+                    if (existing.state == HoldState.AUTO_HELD && targetState == HoldState.MANUAL_HELD) {
+                        existing.state = HoldState.MANUAL_HELD;
+                        paused++;
+                    } else if (existing.state == HoldState.RESUME_REQUESTED) {
+                        if (existing.windDownComplete) {
+                            if (chunky.pause(world)) {
+                                existing.windDownComplete = false;
+                                existing.postWindDownAttempts = 0;
+                                existing.state = targetState;
+                                paused++;
+                            }
+                        } else {
+                            existing.state = targetState;
+                            paused++;
+                        }
+                    }
+                    continue;
+                }
                 if (chunky.pause(world)) {
                     paused++;
-                    if (heldWorlds.putIfAbsent(world, 0) == null) {
-                        Disconnectum.LOGGER.info("Paused Chunky task for {} while the server catches up", world);
-                    }
+                    heldWorlds.put(world, new HeldWorld(targetState));
+                    Disconnectum.LOGGER.info("Paused Chunky task for {} ({})",
+                            world, targetState == HoldState.MANUAL_HELD ? "manual" : "overload");
                 }
             }
             consecutiveFailures = 0;
@@ -202,15 +355,31 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         return paused;
     }
 
-    private void resumeHeldTasks() {
-        ChunkyBridge chunky = bridge();
+    private void pollWindDown() {
+        if (heldWorlds.isEmpty()) {
+            return;
+        }
+        ChunkyControl chunky = bridge();
         if (chunky == null) {
-            heldWorlds.clear();
             return;
         }
         try {
             for (String world : new ArrayList<>(heldWorlds.keySet())) {
-                resumeWorld(chunky, world);
+                HeldWorld entry = heldWorlds.get(world);
+                if (entry == null) {
+                    continue;
+                }
+                boolean running = chunky.isRunning(world);
+                if (!running) {
+                    entry.windDownComplete = true;
+                    if (chunky.isSavedTaskCancelledOrMissing(world)) {
+                        heldWorlds.remove(world);
+                        Disconnectum.LOGGER.info("Chunky task for {} was cancelled or finished; stopped tracking", world);
+                    }
+                } else if (entry.windDownComplete) {
+                    // task became active again after finishing wind-down -> player resumed manually
+                    heldWorlds.remove(world);
+                }
             }
             consecutiveFailures = 0;
         } catch (ChunkyBridgeException exception) {
@@ -218,25 +387,97 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         }
     }
 
-    private void resumeWorld(ChunkyBridge chunky, String world) {
+    private int drainResumeRequested(boolean serverStalled) {
+        return resumeMatching(HoldState.RESUME_REQUESTED, serverStalled, false);
+    }
+
+    private int resumeMatching(HoldState matchingState, boolean serverStalled, boolean recordAutoTimestamp) {
+        if (heldWorlds.isEmpty()) {
+            return 0;
+        }
+        ChunkyControl chunky = bridge();
+        if (chunky == null) {
+            heldWorlds.clear();
+            return 0;
+        }
+        int resumed = 0;
+        try {
+            for (String world : new ArrayList<>(heldWorlds.keySet())) {
+                HeldWorld entry = heldWorlds.get(world);
+                if (entry == null || entry.state != matchingState) {
+                    continue;
+                }
+                if (resumeWorld(chunky, world, entry, serverStalled, recordAutoTimestamp)) {
+                    resumed++;
+                }
+            }
+            consecutiveFailures = 0;
+        } catch (ChunkyBridgeException exception) {
+            recordFailure(exception);
+        }
+        return resumed;
+    }
+
+    private boolean resumeWorld(ChunkyControl chunky, String world, HeldWorld entry,
+                                boolean serverStalled, boolean recordAutoTimestamp) {
+        if (serverStalled) {
+            return false;
+        }
+        // GenerationTask.stopped isn't volatile and stays in generationTasks until in-flight chunks finish;
+        // wait out wind-down without burning postWindDownAttempts
+        if (chunky.isRunning(world)) {
+            if (entry.windDownComplete) {
+                heldWorlds.remove(world);
+            }
+            return false;
+        }
+        entry.windDownComplete = true;
+        if (chunky.isSavedTaskCancelledOrMissing(world)) {
+            heldWorlds.remove(world);
+            Disconnectum.LOGGER.info("Chunky task for {} was cancelled or finished; stopped tracking", world);
+            return false;
+        }
         if (chunky.resume(world)) {
             heldWorlds.remove(world);
+            if (recordAutoTimestamp) {
+                lastAutoResumeNanos = clockNanos.getAsLong();
+                awaitingStabilityCheck = true;
+            }
             Disconnectum.LOGGER.info("Continued Chunky task for {}", world);
-            return;
+            return true;
         }
-        // The task is probably still winding down after the pause; try again on the next periodic tick.
-        int attempts = heldWorlds.merge(world, 1, Integer::sum);
-        if (attempts >= MAX_RESUME_ATTEMPTS) {
+        entry.postWindDownAttempts++;
+        if (entry.postWindDownAttempts >= MAX_RESUME_ATTEMPTS) {
             heldWorlds.remove(world);
             Disconnectum.LOGGER.warn("Gave up continuing Chunky task for {}; use /chunky continue", world);
         }
+        return false;
     }
 
-    /** Logs the first failure of a streak with its stack trace, and gives up for the session after a few. */
+    private boolean hasState(HoldState target) {
+        for (HeldWorld entry : heldWorlds.values()) {
+            if (entry.state == target) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private int countState(HoldState target) {
+        int count = 0;
+        for (HeldWorld entry : heldWorlds.values()) {
+            if (entry.state == target) {
+                count++;
+            }
+        }
+        return count;
+    }
+
     private void recordFailure(ChunkyBridgeException exception) {
         consecutiveFailures++;
         if (consecutiveFailures == 1) {
-            Disconnectum.LOGGER.warn("Talking to Chunky failed (Chunky {}); will retry", chunkyVersion(), exception);
+            Disconnectum.LOGGER.warn("Talking to Chunky failed (Chunky {}); will retry",
+                    CompatRegistry.modVersion(CompatRegistry.CHUNKY), exception);
         }
         if (consecutiveFailures >= MAX_BRIDGE_FAILURES) {
             bridge = null;
@@ -247,33 +488,32 @@ public final class ChunkyThrottle implements BackgroundWorkThrottle {
         }
     }
 
-    /** Resolves the bridge lazily; a failure is logged once and disables the integration. */
-    private ChunkyBridge bridge() {
+    private ChunkyControl bridge() {
         if (bridge != null) {
             return bridge;
         }
         if (bridgeState != BridgeState.NOT_CHECKED) {
             return null;
         }
-        if (!ModList.get().isLoaded(CHUNKY_MOD_ID)) {
+        if (!modLoaded.getAsBoolean()) {
             bridgeState = BridgeState.NOT_INSTALLED;
             return null;
         }
         try {
-            bridge = ChunkyBridge.create(ChunkyThrottle.class.getClassLoader());
+            bridge = bridgeFactory.create();
             bridgeState = BridgeState.READY;
-            Disconnectum.LOGGER.info("Chunky {} detected, integration ready", chunkyVersion());
+            Disconnectum.LOGGER.info("Chunky {} detected, integration ready",
+                    CompatRegistry.modVersion(CompatRegistry.CHUNKY));
         } catch (ReflectiveOperationException | LinkageError exception) {
             bridgeState = BridgeState.INCOMPATIBLE;
             Disconnectum.LOGGER.warn("Chunky {} is installed but its API changed; integration disabled",
-                    chunkyVersion(), exception);
+                    CompatRegistry.modVersion(CompatRegistry.CHUNKY), exception);
         }
         return bridge;
     }
 
-    private static String chunkyVersion() {
-        return ModList.get().getModContainerById(CHUNKY_MOD_ID)
-                .map(container -> container.getModInfo().getVersion().toString())
-                .orElse("unknown");
+    private static ChunkyOptions readConfigOptions() {
+        DisconnectumConfig.Chunky cfg = DisconnectumConfig.get().chunky();
+        return new ChunkyOptions(cfg.mode(), cfg.warnAfterSeconds(), cfg.warnRepeatSeconds(), cfg.ignoreMinutes());
     }
 }

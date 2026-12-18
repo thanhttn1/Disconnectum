@@ -1,51 +1,80 @@
 package me.thanhtnt2.disconnectum.optimization.throttle;
 
 import java.util.ArrayList;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.WeakHashMap;
+import java.util.function.BooleanSupplier;
+import java.util.function.IntSupplier;
 
 import me.thanhtnt2.disconnectum.optimization.Disconnectum;
+import me.thanhtnt2.disconnectum.optimization.compat.CompatRegistry;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
 
-/**
- * Lowers the priority of background worker threads so the server thread and the render thread are
- * scheduled first when the CPU is saturated, and puts every change back when the feature is switched off.
- *
- * <p>Minecraft's shared pool ("Worker-Main-N") is a {@link java.util.concurrent.ForkJoinPool} that creates and
- * retires threads at will, so a one-off change would not last. Instead the thread list is swept periodically.
- * The sweep uses {@link ThreadGroup#enumerate}, which does not pause the JVM, unlike
- * {@link Thread#getAllStackTraces()}.
- *
- * <p>Every change is remembered together with the thread's original priority. {@link #restoreAll()} only
- * touches a thread whose priority is still the value we set, so a priority that another mod chose in the
- * meantime is never overwritten. The map holds threads weakly and cannot keep a dead thread alive.
- *
- * <p>Server thread only; the class is not thread safe by design.
- */
 public final class WorkerThreadGovernor {
+
+    private static final String MAIN_WORKER_PREFIX = "Worker-Main-";
 
     private record Change(int original, int applied) {
     }
 
+    private final BooleanSupplier threadTweakLoaded;
+    private final IntSupplier serverThreadPriority;
     private final Map<Thread, Change> changes = new WeakHashMap<>();
-    private boolean loggedFirstChange;
 
-    /**
-     * Applies the configured priority to every matching thread, or restores all of them when the feature is off.
-     *
-     * @param active {@code false} while the whole mod is switched off
-     * @return how many threads had their priority lowered by this sweep
-     */
+    private boolean loggedFirstChange;
+    private boolean loggedThreadTweakDeferral;
+    private volatile boolean deferredToThreadTweak;
+    private volatile int lastEffectivePriority = Thread.NORM_PRIORITY;
+
+    public WorkerThreadGovernor() {
+        this(CompatRegistry::isThreadTweakLoaded, () -> Thread.currentThread().getPriority());
+    }
+
+    WorkerThreadGovernor(BooleanSupplier threadTweakLoaded, IntSupplier serverThreadPriority) {
+        this.threadTweakLoaded = threadTweakLoaded;
+        this.serverThreadPriority = serverThreadPriority;
+    }
+
     public int sweep(DisconnectumConfig.Threads config, boolean active) {
-        if (!active || !config.enabled() || config.namePrefixes().isEmpty()) {
+        return sweep(config, active, false);
+    }
+
+    public int sweep(DisconnectumConfig.Threads config, boolean active, boolean serverOverloaded) {
+        return sweep(active && config.enabled(), config.workerPriority(), config.namePrefixes(),
+                config.lowerMainWorkersOnlyWhileOverloaded(), config.overrideThreadMods(), serverOverloaded);
+    }
+
+    public synchronized int sweep(boolean active, int requestedPriority, List<String> configuredPrefixes,
+                                  boolean lowerMainWorkersOnlyWhileOverloaded, boolean overrideThreadMods,
+                                  boolean serverOverloaded) {
+        pruneDeadThreads();
+        if (!active) {
+            restoreAll();
+            deferredToThreadTweak = false;
+            return 0;
+        }
+
+        List<String> effectivePrefixes = resolveEffectivePrefixes(
+                configuredPrefixes, lowerMainWorkersOnlyWhileOverloaded, overrideThreadMods, serverOverloaded);
+
+        if (effectivePrefixes.isEmpty()) {
             restoreAll();
             return 0;
         }
-        int target = Math.clamp(config.workerPriority(), Thread.MIN_PRIORITY, Thread.MAX_PRIORITY);
+
+        // stay strictly below server thread priority (ModernFix sets IntegratedServer to 4)
+        int serverPrio = Math.clamp(serverThreadPriority.getAsInt(), Thread.MIN_PRIORITY, Thread.MAX_PRIORITY);
+        int ceiling = Math.max(Thread.MIN_PRIORITY, serverPrio - 1);
+        int target = Math.clamp(requestedPriority, Thread.MIN_PRIORITY, ceiling);
+        lastEffectivePriority = target;
+
+        restoreNonMatching(effectivePrefixes);
+
         int lowered = 0;
         for (Thread thread : snapshotThreads()) {
-            if (thread == null || !thread.isAlive() || !matches(thread.getName(), config.namePrefixes())) {
+            if (thread == null || !thread.isAlive() || !matches(thread.getName(), effectivePrefixes)) {
                 continue;
             }
             if (apply(thread, target)) {
@@ -59,24 +88,92 @@ public final class WorkerThreadGovernor {
         return lowered;
     }
 
-    /** Puts every thread we touched back to its original priority, unless someone else changed it since. */
-    public void restoreAll() {
+    public synchronized void restoreAll() {
         if (changes.isEmpty()) {
             return;
         }
         for (Map.Entry<Thread, Change> entry : new ArrayList<>(changes.entrySet())) {
-            Thread thread = entry.getKey();
-            Change change = entry.getValue();
-            if (thread != null && thread.isAlive() && thread.getPriority() == change.applied()) {
-                thread.setPriority(change.original());
-            }
+            restoreThread(entry.getKey(), entry.getValue());
         }
         changes.clear();
     }
 
-    /** Number of live threads currently held at a lowered priority. */
-    public int loweredThreadCount() {
+    public synchronized int loweredThreadCount() {
+        pruneDeadThreads();
         return changes.size();
+    }
+
+    public boolean isDeferredToThreadTweak() {
+        return deferredToThreadTweak;
+    }
+
+    public int lastEffectivePriority() {
+        return lastEffectivePriority;
+    }
+
+    private List<String> resolveEffectivePrefixes(List<String> configuredPrefixes,
+                                                  boolean lowerMainWorkersOnlyWhileOverloaded,
+                                                  boolean overrideThreadMods,
+                                                  boolean serverOverloaded) {
+        boolean deferMain = threadTweakLoaded.getAsBoolean() && !overrideThreadMods;
+        List<String> result = new ArrayList<>(configuredPrefixes.size() + 1);
+        boolean sawMainPrefix = false;
+        boolean skippedMainForThreadTweak = false;
+
+        for (String prefix : configuredPrefixes) {
+            if (prefix == null || prefix.isBlank()) {
+                continue;
+            }
+            if (isMainWorkerPrefix(prefix)) {
+                sawMainPrefix = true;
+                if (deferMain) {
+                    skippedMainForThreadTweak = true;
+                    continue;
+                }
+            }
+            result.add(prefix);
+        }
+
+        if (lowerMainWorkersOnlyWhileOverloaded && !sawMainPrefix) {
+            if (deferMain) {
+                skippedMainForThreadTweak = true;
+            } else if (serverOverloaded) {
+                result.add(MAIN_WORKER_PREFIX);
+            }
+        }
+
+        deferredToThreadTweak = skippedMainForThreadTweak;
+        if (skippedMainForThreadTweak && !loggedThreadTweakDeferral) {
+            loggedThreadTweakDeferral = true;
+            Disconnectum.LOGGER.info("ThreadTweak detected; deferring {} priority management to it", MAIN_WORKER_PREFIX);
+        }
+        return result;
+    }
+
+    private void restoreNonMatching(List<String> activePrefixes) {
+        Iterator<Map.Entry<Thread, Change>> iterator = changes.entrySet().iterator();
+        while (iterator.hasNext()) {
+            Map.Entry<Thread, Change> entry = iterator.next();
+            Thread thread = entry.getKey();
+            if (thread == null || !thread.isAlive()) {
+                iterator.remove();
+                continue;
+            }
+            if (!matches(thread.getName(), activePrefixes)) {
+                restoreThread(thread, entry.getValue());
+                iterator.remove();
+            }
+        }
+    }
+
+    private void pruneDeadThreads() {
+        changes.entrySet().removeIf(entry -> entry.getKey() == null || !entry.getKey().isAlive());
+    }
+
+    private static void restoreThread(Thread thread, Change change) {
+        if (thread != null && thread.isAlive() && thread.getPriority() == change.applied()) {
+            thread.setPriority(change.original());
+        }
     }
 
     private boolean apply(Thread thread, int target) {
@@ -86,16 +183,30 @@ public final class WorkerThreadGovernor {
             if (current <= target) {
                 return false;
             }
-            changes.put(thread, new Change(current, target));
             thread.setPriority(target);
-            return true;
+            // ThreadGroup maxPriority or JVM limits can clamp setPriority; store the real applied value
+            int actual = thread.getPriority();
+            if (actual < current) {
+                changes.put(thread, new Change(current, actual));
+                return true;
+            }
+            return false;
         }
-        if (current == known.applied() && current != target) {
-            // The configured priority changed while the thread was already lowered.
-            changes.put(thread, new Change(known.original(), target));
-            thread.setPriority(target);
+        int desired = Math.min(target, known.original());
+        if (current == known.applied() && current != desired) {
+            thread.setPriority(desired);
+            int actual = thread.getPriority();
+            if (actual == known.original()) {
+                changes.remove(thread);
+            } else {
+                changes.put(thread, new Change(known.original(), actual));
+            }
         }
         return false;
+    }
+
+    private static boolean isMainWorkerPrefix(String prefix) {
+        return prefix.startsWith("Worker-Main") || MAIN_WORKER_PREFIX.startsWith(prefix);
     }
 
     private static boolean matches(String threadName, List<String> prefixes) {
@@ -112,7 +223,6 @@ public final class WorkerThreadGovernor {
         while (root.getParent() != null) {
             root = root.getParent();
         }
-        // enumerate() silently truncates, so retry with a bigger buffer until everything fits.
         Thread[] buffer = new Thread[root.activeCount() + 32];
         int count = root.enumerate(buffer, true);
         while (count == buffer.length) {

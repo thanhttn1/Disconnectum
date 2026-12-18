@@ -10,11 +10,9 @@ displayName="${mod_name}"
 authors="thanhtnt2"
 displayURL="https://github.com/thanhttn1/Disconnectum"
 description='''
-An optimization mod for singleplayer that prevents the "server disconnected" problem in heavy modpacks.
+Prevents lag spikes, chunk generation, and server stalls from kicking players with "Timed out" or "Disconnected" on singleplayer, LAN, and dedicated servers.
 
-Một mod tối ưu dành cho chơi đơn khi gặp hiện tượng "server disconnected".
-
-Details, commands and compatibility notes: see the README.
+Giảm tình trạng bị kick "Timed out" / "Server disconnected" do lag hoặc đứng server khi chơi đơn, mở LAN và server riêng trên các modpack nặng.
 '''
 
 [[mixins]]
@@ -23,7 +21,7 @@ config="${mod_id}.mixins.json"
 [[dependencies.${mod_id}]]
 modId="neoforge"
 type="required"
-versionRange="[${neo_version},)"
+versionRange="${neo_version_range}"
 ordering="NONE"
 side="BOTH"
 
@@ -38,5 +36,5 @@ side="BOTH"
 modId="chunky"
 type="optional"
 versionRange="[1.4.0,)"
-ordering="AFTER"
+ordering="NONE"
 side="BOTH"

@@ -1,10 +1,17 @@
 {
-  "required": false,
+  "required": true,
   "minVersion": "0.8.5",
   "package": "me.thanhtnt2.disconnectum.optimization.mixin",
   "compatibilityLevel": "JAVA_21",
+  "plugin": "me.thanhtnt2.disconnectum.optimization.mixin.DisconnectumMixinPlugin",
   "mixins": [
-    "ServerKeepAliveMixin"
+    "ServerCommonPacketListenerMixin",
+    "ServerLoginPacketListenerMixin",
+    "ServerConnectionChannelMixin",
+    "ServerWatchdogMixin"
+  ],
+  "client": [
+    "ClientConnectionChannelMixin"
   ],
   "injectors": {
     "defaultRequire": 1

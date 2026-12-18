@@ -3,21 +3,36 @@ package me.thanhtnt2.disconnectum.optimization.config;
 import java.util.Locale;
 import java.util.Optional;
 
-/**
- * Ready-made option sets applied by {@code /disconnectum preset <name>}.
- *
- * <p>A preset only changes the values listed in {@link Values}; every other option keeps what the player set.
- */
 public enum ConfigPreset {
 
-    /** For a capable PC: late to complain, Chunky runs freely unless the server really struggles. */
-    RELAXED(new Values(true, 50.0D, 40.0D, 30.0D, 5.0D, 2500.0D, 0, ChunkyMode.ASK, 16, 4, 5000)),
-    /** The default; tuned for a heavy modpack on an average laptop. */
-    BALANCED(new Values(true, 45.0D, 35.0D, 15.0D, 3.0D, 1500.0D, 0, ChunkyMode.ASK, 8, 3, 3000)),
-    /** For a weak PC: reacts early, pauses Chunky by itself and keeps its parallelism very low. */
-    STRICT(new Values(true, 40.0D, 30.0D, 10.0D, 2.0D, 1000.0D, 30, ChunkyMode.AUTO, 4, 2, 2000)),
-    /** Turns the whole mod off without removing it. */
-    OFF(new Values(false, 45.0D, 35.0D, 15.0D, 3.0D, 1500.0D, 0, ChunkyMode.OFF, 0, 5, 3000));
+    RELAXED(new Values(
+            true, 50.0D, 40.0D, 30.0D, 5.0D, 2500.0D, 0,
+            ChunkyMode.ASK, 16,
+            true, 4,
+            true, 5000, 60, true,
+            true, 30,
+            true, true)),
+    BALANCED(new Values(
+            true, 45.0D, 35.0D, 15.0D, 3.0D, 1500.0D, 0,
+            ChunkyMode.ASK, 8,
+            true, 3,
+            true, 3000, 60, true,
+            true, 30,
+            true, true)),
+    STRICT(new Values(
+            true, 40.0D, 30.0D, 10.0D, 2.0D, 1000.0D, 30,
+            ChunkyMode.AUTO, 4,
+            true, 2,
+            true, 2000, 90, true,
+            true, 60,
+            true, true)),
+    OFF(new Values(
+            false, 45.0D, 35.0D, 15.0D, 3.0D, 1500.0D, 0,
+            ChunkyMode.OFF, 0,
+            false, 5,
+            false, 3000, 60, false,
+            false, 0,
+            false, false));
 
     private final Values values;
 
@@ -42,12 +57,15 @@ public enum ConfigPreset {
         return Optional.empty();
     }
 
-    /** The options a preset controls. {@code chunkyMaxWorkingCount} needs a game restart to take effect. */
-    public record Values(boolean enabled,
-                         double enterTickMillis, double exitTickMillis,
-                         double enterLagMillis, double exitLagMillis,
-                         double spikeTickMillis, int startupGraceSeconds,
-                         ChunkyMode chunkyMode, int chunkyMaxWorkingCount,
-                         int workerPriority, int serverStallMillis) {
+    public record Values(
+            boolean enabled,
+            double enterTickMillis, double exitTickMillis,
+            double enterLagMillis, double exitLagMillis,
+            double spikeTickMillis, int startupGraceSeconds,
+            ChunkyMode chunkyMode, int chunkyMaxWorkingCount,
+            boolean threadsEnabled, int workerPriority,
+            boolean forgiveServerStalls, int serverStallMillis, int maxStallGraceSeconds, boolean offTickHeartbeat,
+            boolean watchdogEnabled, int watchdogGraceSeconds,
+            boolean mineColoniesEnabled, boolean hiccupMeter) {
     }
 }

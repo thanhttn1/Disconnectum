@@ -5,8 +5,12 @@ import me.thanhtnt2.disconnectum.optimization.api.BackgroundWorkThrottle;
 import me.thanhtnt2.disconnectum.optimization.api.DisconnectumApi;
 import me.thanhtnt2.disconnectum.optimization.api.ServerLoadSnapshot;
 import me.thanhtnt2.disconnectum.optimization.api.event.OverloadStateChangedEvent;
+import me.thanhtnt2.disconnectum.optimization.compat.MineColoniesThrottle;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadMonitor.Transition;
+import me.thanhtnt2.disconnectum.optimization.network.KeepAliveStats;
+import me.thanhtnt2.disconnectum.optimization.network.StallHeartbeatService;
+import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyThrottle;
 import me.thanhtnt2.disconnectum.optimization.throttle.WorkerThreadGovernor;
 import net.minecraft.server.MinecraftServer;
 import net.neoforged.bus.api.EventPriority;
@@ -17,90 +21,130 @@ import net.neoforged.neoforge.event.server.ServerStartingEvent;
 import net.neoforged.neoforge.event.server.ServerStoppedEvent;
 import net.neoforged.neoforge.event.tick.ServerTickEvent;
 
-/**
- * Game-bus glue: feeds tick timings to the monitor and turns its decisions into throttle calls.
- *
- * <p>The pre-tick listener runs first and the post-tick listener last, so the measured tick includes the work
- * of every other mod's tick listeners. Runs on the server thread only.
- */
 public final class ServerLoadEvents {
 
     private static final int PERIODIC_INTERVAL_TICKS = 20;
 
     private final ServerLoadMonitor monitor = ServerLoadMonitor.INSTANCE;
+    private final ChunkyThrottle chunkyThrottle;
+    private final MineColoniesThrottle mineColoniesThrottle;
     private final WorkerThreadGovernor governor;
     private final HiccupMeter hiccupMeter;
+    private final StallSensor stallSensor;
+
     private long tickCounter;
     private boolean startupGraceStarted;
-    /** True while the mod has state that must be cleaned up if the master switch is turned off. */
     private boolean active;
+    private boolean wasOverloaded;
 
-    public ServerLoadEvents(WorkerThreadGovernor governor, HiccupMeter hiccupMeter) {
+    public ServerLoadEvents(ChunkyThrottle chunkyThrottle,
+                            MineColoniesThrottle mineColoniesThrottle,
+                            WorkerThreadGovernor governor,
+                            HiccupMeter hiccupMeter,
+                            StallSensor stallSensor) {
+        this.chunkyThrottle = chunkyThrottle;
+        this.mineColoniesThrottle = mineColoniesThrottle;
         this.governor = governor;
         this.hiccupMeter = hiccupMeter;
+        this.stallSensor = stallSensor;
     }
 
     @SubscribeEvent(priority = EventPriority.HIGHEST)
     public void onTickStart(ServerTickEvent.Pre event) {
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
         if (!settings.enabled()) {
             return;
         }
-        monitor.onTickStart(System.nanoTime(), settings.monitor());
+        long nowNanos = System.nanoTime();
+        stallSensor.markProgress(nowNanos);
+        MinecraftServer server = event.getServer();
+        boolean pausedGap = stallSensor.consumePausedSinceLastTick() || server.isPaused();
+        long targetTickNanos = server.tickRateManager().nanosecondsPerTick();
+        boolean sprinting = server.tickRateManager().isSprinting();
+        monitor.onTickStart(nowNanos, settings.monitor(), targetTickNanos, pausedGap, sprinting);
+    }
+
+    // runs after MineColonies' NORMAL pre-tick listener so slownessFactor clamp applies before entities tick
+    @SubscribeEvent(priority = EventPriority.LOWEST)
+    public void onTickStartLowest(ServerTickEvent.Pre event) {
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
+        mineColoniesThrottle.onServerTickPreLowest(
+                settings.mineColonies(), settings.enabled(), monitor.snapshot().overloaded());
     }
 
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onTickEnd(ServerTickEvent.Post event) {
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
+        MinecraftServer server = event.getServer();
         if (!settings.enabled()) {
-            deactivate(event.getServer());
+            deactivate(server);
+            tickCounter++;
+            if (tickCounter % PERIODIC_INTERVAL_TICKS == 0 && chunkyThrottle.hasPendingReleases()) {
+                chunkyThrottle.tickPendingReleases();
+            }
             return;
         }
-        MinecraftServer server = event.getServer();
         active = true;
-        if (settings.diagnostics().hiccupMeter() && !hiccupMeter.isRunning()) {
-            hiccupMeter.start();
-        }
-        Transition transition = monitor.onTickEnd(System.nanoTime(), settings.monitor());
+        syncBackgroundMonitors(server, settings);
+
+        long nowNanos = System.nanoTime();
+        stallSensor.markProgress(nowNanos);
+        Transition transition = monitor.onTickEnd(nowNanos, settings.monitor());
         if (transition != Transition.NONE) {
             dispatch(server, transition, settings);
         }
 
+        boolean overloaded = monitor.snapshot().overloaded();
         tickCounter++;
         if (tickCounter % settings.threads().scanIntervalTicks() == 0) {
-            governor.sweep(settings.threads(), true);
+            governor.sweep(settings.threads(), true, overloaded);
         }
         if (tickCounter % PERIODIC_INTERVAL_TICKS == 0) {
             runPeriodicHooks(server);
         }
     }
 
-    /** Runs after Chunky's own listener, so tasks it auto-resumed are visible and can be paused right away. */
+    // LOWEST runs after Chunky's NORMAL ServerStarting listener so auto-resumed tasks are already visible
     @SubscribeEvent(priority = EventPriority.LOWEST)
     public void onServerStarting(ServerStartingEvent event) {
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
-        if (settings.enabled() && settings.diagnostics().hiccupMeter()) {
-            hiccupMeter.start();
+        MinecraftServer server = event.getServer();
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
+        monitor.markServerStarted(System.nanoTime());
+        if (settings.enabled()) {
+            stallSensor.start(server);
+            if (settings.diagnostics().hiccupMeter()) {
+                hiccupMeter.start();
+            }
         }
-        beginStartupGrace(event.getServer());
+        beginStartupGrace(server);
     }
 
     @SubscribeEvent
     public void onServerStarted(ServerStartedEvent event) {
-        beginStartupGrace(event.getServer());
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
-        governor.sweep(settings.threads(), settings.enabled());
+        MinecraftServer server = event.getServer();
+        beginStartupGrace(server);
+        mineColoniesThrottle.probe();
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
+        governor.sweep(settings.threads(), settings.enabled(), monitor.snapshot().overloaded());
     }
 
     @SubscribeEvent
     public void onServerStopped(ServerStoppedEvent event) {
+        stallSensor.stop();
+        stallSensor.reset();
         hiccupMeter.stop();
-        // The worker pool outlives the world, so leave its threads exactly as we found them.
+        hiccupMeter.reset();
         governor.restoreAll();
+        StallHeartbeatService.clearAll();
+        KeepAliveStats.reset();
+        WatchdogGuard.reset();
+
         active = false;
-        monitor.reset();
+        wasOverloaded = false;
         startupGraceStarted = false;
         tickCounter = 0L;
+        monitor.reset();
+
         for (BackgroundWorkThrottle throttle : DisconnectumApi.getThrottles()) {
             try {
                 throttle.onServerStopped();
@@ -110,30 +154,50 @@ public final class ServerLoadEvents {
         }
     }
 
-    /**
-     * Runs once when the master switch is turned off while the mod was working: releases everything that was
-     * held back (paused Chunky tasks, lowered thread priorities) so that "off" really means off.
-     */
+    private void syncBackgroundMonitors(MinecraftServer server, DisconnectumConfig.Snapshot settings) {
+        if (!stallSensor.isRunning()) {
+            stallSensor.start(server);
+        }
+        boolean wantHiccup = settings.diagnostics().hiccupMeter();
+        if (wantHiccup && !hiccupMeter.isRunning()) {
+            hiccupMeter.start();
+        } else if (!wantHiccup && hiccupMeter.isRunning()) {
+            hiccupMeter.stop();
+        }
+    }
+
     private void deactivate(MinecraftServer server) {
         if (!active) {
             return;
         }
         active = false;
+        boolean previouslyOverloaded = wasOverloaded || monitor.snapshot().overloaded();
+        wasOverloaded = false;
+
         monitor.reset();
         governor.restoreAll();
         hiccupMeter.stop();
-        for (BackgroundWorkThrottle throttle : DisconnectumApi.getThrottles()) {
-            try {
-                throttle.onOverloadEnd(server, ServerLoadSnapshot.IDLE);
-            } catch (RuntimeException | LinkageError exception) {
-                Disconnectum.LOGGER.error("Throttle {} failed while the mod was switched off", throttle, exception);
+        stallSensor.stop();
+        chunkyThrottle.releaseAll();
+
+        if (previouslyOverloaded) {
+            for (BackgroundWorkThrottle throttle : DisconnectumApi.getThrottles()) {
+                if (throttle == chunkyThrottle) {
+                    continue;
+                }
+                try {
+                    throttle.onOverloadEnd(server, ServerLoadSnapshot.IDLE);
+                } catch (RuntimeException | LinkageError exception) {
+                    Disconnectum.LOGGER.error("Throttle {} failed while the mod was switched off", throttle, exception);
+                }
             }
+            NeoForge.EVENT_BUS.post(new OverloadStateChangedEvent(server, ServerLoadSnapshot.IDLE, false));
         }
         Disconnectum.LOGGER.info("Disconnectum switched off: held tasks released, thread priorities restored");
     }
 
     private void beginStartupGrace(MinecraftServer server) {
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
         int graceSeconds = settings.monitor().startupGraceSeconds();
         if (!settings.enabled() || graceSeconds <= 0 || startupGraceStarted) {
             return;
@@ -145,8 +209,9 @@ public final class ServerLoadEvents {
         }
     }
 
-    private void dispatch(MinecraftServer server, Transition transition, DisconnectumConfig.Settings settings) {
+    private void dispatch(MinecraftServer server, Transition transition, DisconnectumConfig.Snapshot settings) {
         boolean overloaded = transition == Transition.ENTERED_OVERLOAD;
+        wasOverloaded = overloaded;
         ServerLoadSnapshot snapshot = monitor.snapshot();
         if (settings.logTransitions()) {
             Disconnectum.LOGGER.info("Server {} (tick {} ms, lag {} ms)",
@@ -165,9 +230,7 @@ public final class ServerLoadEvents {
             }
         }
         NeoForge.EVENT_BUS.post(new OverloadStateChangedEvent(server, snapshot, overloaded));
-        if (overloaded) {
-            governor.sweep(settings.threads(), true);
-        }
+        governor.sweep(settings.threads(), true, overloaded);
     }
 
     private void runPeriodicHooks(MinecraftServer server) {

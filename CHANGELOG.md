@@ -1,5 +1,46 @@
 # Changelog
 
+## [2.0.0]
+
+### Added
+- **Off-tick stall heartbeat (`StallHeartbeatService` + `StallSensor`)**: sends protocol-safe heartbeats on the Netty EventLoop during active server tick freezes (after `heartbeatTriggerMillis = 8000 ms`, every `10000 ms`, up to `maxStallGraceSeconds = 60 s`) so even unmodded remote and LAN clients survive past vanilla's 30 s read timeout.
+- **Channel-init Netty read timeout (`ServerConnectionChannelMixin`, `ClientConnectionChannelMixin`)**: raises TCP `ReadTimeoutHandler` before Login and Configuration phases on both server and client (default 90 s), using `max(existing, configured)` so higher values from mods like PacketFixer are never lowered.
+- **Login phase timeout extension (`ServerLoginPacketListenerMixin`)**: extends vanilla's 600-tick (30 s) slow-login timeout up to `keepAlive.loginTimeoutSeconds` (default 90 s).
+- **Bounded, deadlock-safe ServerWatchdog grace (`ServerWatchdogMixin` + `WatchdogGuard`)**: extends dedicated server `max-tick-time` by up to `+30 s` (90 s hard cap) while the server thread is making progress and `findDeadlockedThreads()` reports no deadlock. Automatically defers to TT20.
+- **Per-connection `KeepAliveChallengeRing`**: thread-safe ring buffer of up to 16 in-flight keep-alive challenges with separate RTT timestamps, eliminating the server/Netty data race and ping corruption while enforcing a hard `maxStallGraceSeconds` cap so dead peers still disconnect.
+- **Split client config (`config/disconnectum-client.toml`)**: moved `clientReadTimeoutSeconds` and `fastReplyOnRemote` into a dedicated `CLIENT` config.
+- **Soft-dependency compatibility layer (`CompatRegistry`, `COMPATIBILITY.md`)**: runtime detection for Chunky, MineColonies, PacketFixer, ThreadTweak, ModernFix, TT20, Krypton FNP, ServerCore, Connectivity, C2ME, and Moonrise, plus opt-out MineColonies tick-rate slowness clamp (`mineColonies.enabled = true`, `maxSlownessFactorWhileOverloaded = 1.0`).
+- **`ServerLoadView` stall telemetry**: default `currentStallMillis()` and `isStalling()` methods (plus `DisconnectumApi.getCurrentStallMillis()` / `isServerStalling()`), keeping 1.1.0 API binary/source compatibility.
+- **`DisconnectumMixinPlugin`** (`IMixinConfigPlugin`) with `"required": true` in `disconnectum.mixins.json` and clean client/common mixin separation.
+
+### Changed
+- **NeoForge version range widened** from `[21.1.264,)` to `[21.1.0,)` so Disconnectum loads on standard 1.21.1 modpacks.
+- **`WorkerThreadGovernor` defaults** now target only `["Chunky-"]` instead of lowering vanilla's shared `Worker-Main-` pool 24/7 (which caused chunk-load priority inversion on 4-thread CPUs). Lowering `Worker-Main-` only while overloaded is opt-in and auto-defers to ThreadTweak; target priority is clamped strictly below the server thread's priority.
+- **`ChunkyThrottle`** distinguishes manual `/disconnectum chunky stop` from automatic overload holds, adds adaptive resume backoff (`8 s -> 15 s -> 30 s`) in `AUTO` mode, deduplicates pause calls, stops burning retry attempts while tasks are winding down, and wires `releaseAll()` cleanly when switching to `OFF` or disabling the mod.
+- **`ServerLoadMonitor`** uses `TickRateManager` for its target tick duration, caps rather than drops unpaused `>2000 ms` inter-tick stalls (while ignoring true singleplayer ESC pauses via `StallSensor`), floors `smoothedLagMillis >= 0` to avoid catch-up poisoning, tracks an interval-union recent stall window (covering ticks, autosaves, `runAllTasks()`, multi-tick slowdowns, and JVM freezes), and resets all counters cleanly per world.
+- **`HiccupMeter`** excludes concurrent GC cycle beans (`G1 Concurrent GC`, `ZGC Cycles`, `Shenandoah Cycles`), feeds detected STW freezes into `ServerLoadMonitor`, supports live toggling off, and joins its daemon thread cleanly on stop.
+- **`ConfigPreset.OFF`** now explicitly disables threads, off-tick heartbeat, watchdog grace, MineColonies compat, and hiccup meter. `ConfigPreset.BALANCED` keeps `ChunkyMode.ASK`.
+
+### Fixed
+- Fixed keep-alive guard missing autosave (`saveEverything`), inter-tick task drains (`runAllTasks`), multi-tick slowdowns, `checkIfClosed` Play/Configuration transitions, and whole-JVM freezes.
+- Fixed `ServerLoadMonitor.currentTickElapsedMillis()` cross-thread evaluation race that could return negative durations.
+- Fixed `DisconnectumCommand` catching `IllegalStateException` while NeoForge `ModConfigSpec.ConfigValue#set` threw `NullPointerException` before config load.
+- Fixed `.gameRestart()` stale snapshot on `chunky.maxWorkingCount` after `/disconnectum preset` and missing restart notice when switching to `preset off`.
+- Fixed `ServerLoadEvents.deactivate()` firing unbalanced `onOverloadEnd` calls without `OverloadStateChangedEvent` and leaving `HiccupMeter` running when toggled off live.
+- Fixed `WorkerThreadGovernor` dead-thread count drift and failure to restore threads when prefixes were removed.
+- Fixed `FastKeepAliveHandler` raw `channel.writeAndFlush` protocol hazard and `DisconnectumClient` check-then-act Netty pipeline races.
+- Fixed `ModConfigEvent` subscription firing on `Unloading` instead of only `Loading` / `Reloading`.
+
+### Removed
+- `keepAlive.forgiveSingleplayerOwner` (redundant on MC 1.21.1, which already exempts the singleplayer owner in vanilla `ServerCommonPacketListenerImpl`).
+- `ServerKeepAliveMixin` (replaced by `ServerCommonPacketListenerMixin`, `ServerLoginPacketListenerMixin`, channel-init mixins, and `ServerWatchdogMixin`).
+
+### Upgrade notes
+- Delete `config/disconnectum-common.toml` or run `/disconnectum preset balanced` and remove `"Worker-Main-"` from `threads.threadNamePrefixes`.
+- Client timeout settings now live in `config/disconnectum-client.toml`.
+
+---
+
 ## [1.1.0]
 
 ### Added

@@ -4,55 +4,86 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
-/**
- * Talks to Chunky through reflection only.
- *
- * <p>Why reflection: Chunky is GPLv3 and Disconnectum is MIT. Calling its public API at runtime without
- * linking against it keeps the two licences cleanly apart, and a Chunky update that changes names simply
- * disables this bridge instead of crashing the game.
- *
- * <p>Everything used here is Chunky's public API: {@code ChunkyProvider.get()}, {@code Chunky#getApi()},
- * {@code Chunky#getGenerationTasks()} and {@code ChunkyAPI#pauseTask/continueTask}. Pausing only flags the
- * task as stopped; Chunky finishes its in-flight chunks, saves progress and removes the task by itself.
- * Calls must come from the server thread, the same thread Chunky's own commands run on.
- */
-final class ChunkyBridge {
+final class ChunkyBridge implements ChunkyControl {
 
+    // Chunky is GPLv3; reflection keeps MIT/GPLv3 separate and degrades safely on API changes
     private static final String PROVIDER_CLASS = "org.popcraft.chunky.ChunkyProvider";
     private static final String API_CLASS = "org.popcraft.chunky.api.ChunkyAPI";
 
     private final Method getInstance;
     private final Method getApi;
     private final Method getGenerationTasks;
+    private final Method isRunningMethod;
     private final Method pauseTask;
     private final Method continueTask;
 
+    // optional hooks for detecting /chunky cancel so we don't spam resume retries
+    private final Method getServer;
+    private final Method getWorld;
+    private final Method getTaskLoader;
+    private final Method loadTask;
+    private final Method isCancelled;
+
     private ChunkyBridge(Method getInstance, Method getApi, Method getGenerationTasks,
-                         Method pauseTask, Method continueTask) {
+                         Method isRunningMethod, Method pauseTask, Method continueTask,
+                         Method getServer, Method getWorld, Method getTaskLoader,
+                         Method loadTask, Method isCancelled) {
         this.getInstance = getInstance;
         this.getApi = getApi;
         this.getGenerationTasks = getGenerationTasks;
+        this.isRunningMethod = isRunningMethod;
         this.pauseTask = pauseTask;
         this.continueTask = continueTask;
+        this.getServer = getServer;
+        this.getWorld = getWorld;
+        this.getTaskLoader = getTaskLoader;
+        this.loadTask = loadTask;
+        this.isCancelled = isCancelled;
     }
 
-    /** @throws ReflectiveOperationException when Chunky is missing or its API changed shape */
     static ChunkyBridge create(ClassLoader loader) throws ReflectiveOperationException {
         Class<?> providerClass = Class.forName(PROVIDER_CLASS, false, loader);
         Class<?> apiClass = Class.forName(API_CLASS, false, loader);
         Method getInstance = providerClass.getMethod("get");
         Class<?> chunkyClass = getInstance.getReturnType();
-        return new ChunkyBridge(
-                getInstance,
-                chunkyClass.getMethod("getApi"),
-                chunkyClass.getMethod("getGenerationTasks"),
-                apiClass.getMethod("pauseTask", String.class),
-                apiClass.getMethod("continueTask", String.class));
+
+        Method getApi = chunkyClass.getMethod("getApi");
+        Method getGenerationTasks = chunkyClass.getMethod("getGenerationTasks");
+        Method isRunningMethod = apiClass.getMethod("isRunning", String.class);
+        Method pauseTask = apiClass.getMethod("pauseTask", String.class);
+        Method continueTask = apiClass.getMethod("continueTask", String.class);
+
+        Method getServer = null;
+        Method getWorld = null;
+        Method getTaskLoader = null;
+        Method loadTask = null;
+        Method isCancelled = null;
+        try {
+            getServer = chunkyClass.getMethod("getServer");
+            getTaskLoader = chunkyClass.getMethod("getTaskLoader");
+            Class<?> serverClass = getServer.getReturnType();
+            Class<?> taskLoaderClass = getTaskLoader.getReturnType();
+            getWorld = serverClass.getMethod("getWorld", String.class);
+            Class<?> worldClass = Class.forName("org.popcraft.chunky.platform.World", false, loader);
+            loadTask = taskLoaderClass.getMethod("loadTask", worldClass);
+            Class<?> taskClass = Class.forName("org.popcraft.chunky.GenerationTask", false, loader);
+            isCancelled = taskClass.getMethod("isCancelled");
+        } catch (ReflectiveOperationException ignored) {
+            getServer = null;
+            getWorld = null;
+            getTaskLoader = null;
+            loadTask = null;
+            isCancelled = null;
+        }
+
+        return new ChunkyBridge(getInstance, getApi, getGenerationTasks, isRunningMethod, pauseTask, continueTask,
+                getServer, getWorld, getTaskLoader, loadTask, isCancelled);
     }
 
-    /** Names of worlds that currently have a running Chunky task; empty while Chunky is not initialised. */
-    List<String> runningWorlds() {
+    @Override
+    public List<String> runningWorlds() {
         Object chunky = currentChunky();
         if (chunky == null) {
             return List.of();
@@ -64,12 +95,48 @@ final class ChunkyBridge {
         return List.of();
     }
 
-    boolean pause(String world) {
+    @Override
+    public boolean isRunning(String world) {
+        return callApi(isRunningMethod, world);
+    }
+
+    @Override
+    public boolean pause(String world) {
         return callApi(pauseTask, world);
     }
 
-    boolean resume(String world) {
+    @Override
+    public boolean resume(String world) {
         return callApi(continueTask, world);
+    }
+
+    @Override
+    public boolean isSavedTaskCancelledOrMissing(String world) {
+        if (getServer == null || getWorld == null || getTaskLoader == null || loadTask == null || isCancelled == null) {
+            return false;
+        }
+        Object chunky = currentChunky();
+        if (chunky == null) {
+            return false;
+        }
+        try {
+            Object server = invoke(getServer, chunky);
+            Object loader = invoke(getTaskLoader, chunky);
+            if (server == null || loader == null) {
+                return false;
+            }
+            Object worldOpt = invoke(getWorld, server, world);
+            if (!(worldOpt instanceof Optional<?> optWorld) || optWorld.isEmpty()) {
+                return true;
+            }
+            Object taskOpt = invoke(loadTask, loader, optWorld.get());
+            if (!(taskOpt instanceof Optional<?> optTask) || optTask.isEmpty()) {
+                return true;
+            }
+            return Boolean.TRUE.equals(invoke(isCancelled, optTask.get()));
+        } catch (ChunkyBridgeException ignored) {
+            return false;
+        }
     }
 
     private boolean callApi(Method method, String world) {
@@ -81,15 +148,11 @@ final class ChunkyBridge {
         return api != null && Boolean.TRUE.equals(invoke(method, api, world));
     }
 
-    /**
-     * Chunky's {@code ChunkyProvider.get()} throws {@link IllegalStateException} ("Chunky is not loaded") while it
-     * is not initialised, for example during shutdown. That is a normal state, not a failure, so it maps to
-     * {@code null}. Any other problem is reported as a {@link ChunkyBridgeException}.
-     */
     private Object currentChunky() {
         try {
             return getInstance.invoke(null);
         } catch (InvocationTargetException exception) {
+            // ChunkyProvider.get() throws IllegalStateException before ServerStarting / after ServerStopping
             if (exception.getCause() instanceof IllegalStateException) {
                 return null;
             }
@@ -107,7 +170,6 @@ final class ChunkyBridge {
         }
     }
 
-    /** A call into Chunky failed for a reason other than Chunky simply not being ready. */
     static final class ChunkyBridgeException extends RuntimeException {
         private static final long serialVersionUID = 1L;
 

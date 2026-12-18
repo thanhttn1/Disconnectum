@@ -11,12 +11,6 @@ import net.minecraft.network.chat.Style;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerPlayer;
 
-/**
- * Builds and sends the "server overloaded while Chunky runs" chat message with two clickable choices.
- *
- * <p>Every text uses a translation key with an English fallback, so players whose client lacks the mod's
- * language file (for example on a dedicated server) still read proper English instead of raw keys.
- */
 final class ChunkyWarning {
 
     static final String CONTINUE_COMMAND = "/disconnectum chunky continue";
@@ -25,10 +19,6 @@ final class ChunkyWarning {
     private ChunkyWarning() {
     }
 
-    /**
-     * Sends the warning only to players who are allowed to answer it, so nobody gets buttons that do nothing.
-     * The permission test is the same one the commands use.
-     */
     static void broadcast(MinecraftServer server, ServerLoadSnapshot snapshot, int ignoreMinutes) {
         Component message = build(snapshot, ignoreMinutes);
         for (ServerPlayer player : server.getPlayerList().getPlayers()) {
@@ -52,7 +42,7 @@ final class ChunkyWarning {
         MutableComponent stopButton = button(
                 "disconnectum.chunky.stop", "[Stop Chunky]", ChatFormatting.GREEN, STOP_COMMAND,
                 Component.translatableWithFallback("disconnectum.chunky.stop.hover",
-                        "Pause Chunky now. Disconnectum continues it when the server recovers, or use /disconnectum chunky continue."));
+                        "Pause Chunky now. It stays paused until you run /disconnectum chunky continue."));
 
         return headline.append(Component.literal("\n")).append(continueButton).append(Component.literal("  ")).append(stopButton);
     }

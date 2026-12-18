@@ -6,10 +6,15 @@ import com.mojang.logging.LogUtils;
 
 import me.thanhtnt2.disconnectum.optimization.api.DisconnectumApi;
 import me.thanhtnt2.disconnectum.optimization.command.DisconnectumCommand;
+import me.thanhtnt2.disconnectum.optimization.compat.CompatRegistry;
+import me.thanhtnt2.disconnectum.optimization.compat.MineColoniesThrottle;
 import me.thanhtnt2.disconnectum.optimization.config.DisconnectumConfig;
 import me.thanhtnt2.disconnectum.optimization.monitor.HiccupMeter;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadEvents;
 import me.thanhtnt2.disconnectum.optimization.monitor.ServerLoadMonitor;
+import me.thanhtnt2.disconnectum.optimization.monitor.StallSensor;
+import me.thanhtnt2.disconnectum.optimization.monitor.WatchdogGuard;
+import me.thanhtnt2.disconnectum.optimization.network.StallHeartbeatService;
 import me.thanhtnt2.disconnectum.optimization.throttle.ChunkyThrottle;
 import me.thanhtnt2.disconnectum.optimization.throttle.WorkerThreadGovernor;
 import net.minecraft.resources.ResourceLocation;
@@ -21,34 +26,37 @@ import net.neoforged.fml.event.lifecycle.FMLCommonSetupEvent;
 import net.neoforged.neoforge.common.NeoForge;
 import net.neoforged.neoforge.event.RegisterCommandsEvent;
 
-/**
- * Disconnectum: keeps a heavy modpack from kicking you out of your own world.
- *
- * <p>The mod has no blocks or items, so there are no registries; it only reacts to server ticks, throttles
- * background work, and guards keep-alive packets. See {@code api} for the addon-facing part.
- */
 @Mod(Disconnectum.MOD_ID)
 public final class Disconnectum {
 
     public static final String MOD_ID = "disconnectum";
     public static final Logger LOGGER = LogUtils.getLogger();
 
-    /** Name of the JVM property Chunky reads once, when its generation task class is first loaded. */
     private static final String CHUNKY_MAX_WORKING_PROPERTY = "chunky.maxWorkingCount";
 
     private final ChunkyThrottle chunkyThrottle = new ChunkyThrottle();
+    private final MineColoniesThrottle mineColoniesThrottle = new MineColoniesThrottle();
     private final WorkerThreadGovernor workerThreadGovernor = new WorkerThreadGovernor();
     private final HiccupMeter hiccupMeter = new HiccupMeter();
+    private final StallSensor stallSensor = new StallSensor();
 
+    @SuppressWarnings("deprecation")
     public Disconnectum(IEventBus modEventBus, ModContainer modContainer) {
+        // client config is registered in DisconnectumClient to avoid duplicate CLIENT registration
         modContainer.registerConfig(ModConfig.Type.COMMON, DisconnectumConfig.SPEC);
-        modEventBus.addListener(DisconnectumConfig::onConfigEvent);
+        modEventBus.addListener(DisconnectumConfig::onConfigLoad);
+        modEventBus.addListener(DisconnectumConfig::onConfigReload);
         modEventBus.addListener(this::onCommonSetup);
+
+        WatchdogGuard.setTt20Detector(CompatRegistry::isTt20Loaded);
+        stallSensor.setStallHeartbeatCallback(StallHeartbeatService::onStallDetected);
 
         DisconnectumApi.bindLoadView(ServerLoadMonitor.INSTANCE);
         DisconnectumApi.registerThrottle(ResourceLocation.fromNamespaceAndPath(MOD_ID, "chunky"), chunkyThrottle);
+        DisconnectumApi.registerThrottle(ResourceLocation.fromNamespaceAndPath(MOD_ID, "minecolonies"), mineColoniesThrottle);
 
-        NeoForge.EVENT_BUS.register(new ServerLoadEvents(workerThreadGovernor, hiccupMeter));
+        NeoForge.EVENT_BUS.register(new ServerLoadEvents(
+                chunkyThrottle, mineColoniesThrottle, workerThreadGovernor, hiccupMeter, stallSensor));
         NeoForge.EVENT_BUS.addListener(this::onRegisterCommands);
     }
 
@@ -57,18 +65,22 @@ public final class Disconnectum {
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {
-        DisconnectumCommand.register(event.getDispatcher(), chunkyThrottle, workerThreadGovernor, hiccupMeter);
+        DisconnectumCommand.register(event.getDispatcher(),
+                chunkyThrottle, mineColoniesThrottle, workerThreadGovernor, hiccupMeter, stallSensor);
     }
 
-    /**
-     * Chunky keeps up to 50 chunk requests in flight by default, far too many for a laptop that also hosts the
-     * game. Its limit is read from a system property once, so it has to be set before the first task is created.
-     * A value set by the player (for example in the launcher's JVM arguments) always wins.
-     */
     private static void applyChunkyConcurrencyCap() {
-        DisconnectumConfig.Settings settings = DisconnectumConfig.get();
-        int cap = settings.chunky().maxWorkingCount();
-        if (!settings.enabled() || cap <= 0 || System.getProperty(CHUNKY_MAX_WORKING_PROPERTY) != null) {
+        if (!CompatRegistry.isChunkyLoaded()) {
+            return;
+        }
+        // launcher JVM arg always wins over config
+        if (System.getProperty(CHUNKY_MAX_WORKING_PROPERTY) != null) {
+            return;
+        }
+        DisconnectumConfig.Snapshot settings = DisconnectumConfig.get();
+        int cap = settings.enabled() ? settings.chunky().maxWorkingCount() : 0;
+        DisconnectumConfig.markChunkyCapApplied(cap);
+        if (cap <= 0) {
             return;
         }
         System.setProperty(CHUNKY_MAX_WORKING_PROPERTY, Integer.toString(cap));
